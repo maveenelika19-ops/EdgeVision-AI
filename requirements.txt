@@ -5,7 +5,7 @@ ultralytics>=8.3
 # ByteTrack's linear-assignment dependency; required for Object Tracking.
 lap>=0.5.12
 opencv-python-headless>=4.10,<5
-numpy>=1.26,<2.1
+numpy==2.5.4
 pandas>=2.2
 Pillow>=10
 python-dotenv>=1.0
@@ -16,10 +16,11 @@ streamlit-js-eval>=0.1.0
 streamlit-webrtc>=0.47.9
 mediapipe>=0.10.14
 
-# Advanced local face detection, recognition, and emotion capabilities.
+# Optional local emotion capability. Keep TensorFlow and tf-keras aligned.
 deepface>=0.0.93
-# Its supplied pretrained models are for non-commercial research by default.
-insightface==2.1
-# Keep these matched for DeepFace emotion analysis on Python 3.11.
-tensorflow==2.18.1
-tf-keras==2.18.0
+tensorflow==2.20.0
+tf-keras==2.20.1
+
+# InsightFace is intentionally not listed here. Its package metadata installs
+# regular onnxruntime, which conflicts with the AMD DirectML runtime. For AMD
+# face recognition use requirements_amd.txt and tools/install_amd_insightface.ps1.

@@ -1,4 +1,4 @@
-Real-Time Object Detection and Tracking Using YOLO11
+EdgeVision AI — Intelligent CCTV Monitoring, Tracking and Evidence Management System
 
 Project Overview
 
@@ -22,9 +22,8 @@ Features
 - Vehicle detection for bicycles, cars, motorcycles, buses and trucks
 - Face detection and optional facial-expression estimates
 - Live 3D face mesh and head-pose direction estimation
-- Landmark-based facial symmetry scan for front-facing photos
 - Live webcam detection, zoom and pan controls, and temporary ByteTrack IDs for people and vehicles
-- Live alerts, sound alerts, detection zones, line-crossing counts, FPS status, and optional face blur
+- Live alerts, sound alerts, detection zones, line-crossing counts, real-time FPS/latency counters, and optional face blur
 - Live people and vehicle count chart in webcam detection
 - Live event log with time, object type, tracking ID, and confidence
 - CSV export for live event logs
@@ -50,6 +49,8 @@ Technologies Used
 - NumPy
 - Pillow
 - ImageIO-FFmpeg
+- ONNX Runtime DirectML (AMD Windows acceleration)
+- TensorRT (NVIDIA GPU deployment)
 
 Installation
 
@@ -79,6 +80,50 @@ people and vehicle types but does not identify a person's identity from a
 reference photo.
 
 The first use of 3D face mesh downloads the MediaPipe Face Landmarker model.
+
+## AI Inference Benchmarks
+
+The following measurements were recorded for this project:
+
+| Runtime | Hardware | Inference FPS |
+| --- | --- | ---: |
+| ONNX Runtime DirectML | AMD Radeon(TM) Graphics | 88.23 |
+| TensorRT | NVIDIA Tesla T4 | 464.42 |
+
+TensorRT measured a **5.02x speedup** over the PyTorch baseline. TensorRT
+engines are NVIDIA GPU-specific and remain separate from the Windows AMD
+DirectML workflow.
+
+## AMD DirectML setup
+
+Install the base dependencies first, then the AMD add-on. Do not install the
+regular `onnxruntime` package in the same environment as DirectML.
+
+```powershell
+python -m pip install -r requirements.txt
+python -m pip install -r requirements_amd.txt
+powershell -ExecutionPolicy Bypass -File tools\install_amd_insightface.ps1
+python run_directml.py
+```
+
+The final command launches Streamlit with `DmlExecutionProvider` for ONNX
+models. TensorRT is only selected on an NVIDIA CUDA system with TensorRT.
+
+## NVIDIA Edge AI deployment (6–10 cameras)
+
+Keep the AMD DirectML environment separate. On the dedicated NVIDIA edge PC,
+install the NVIDIA driver, CUDA-enabled PyTorch and the TensorRT version that
+matches the driver/CUDA stack. Then run:
+
+```powershell
+python tools/verify_nvidia_edge_ai.py
+python tools/export_optimized_models.py --format engine --half
+```
+
+The `.engine` file is specific to that NVIDIA GPU. Select
+**TensorRT (.engine) - NVIDIA GPU** in the dashboard only on that edge PC.
+For 6–10 cameras, use at least 12 GB VRAM, 32 GB RAM, NVMe storage for
+models/system, and separate high-capacity storage for recordings.
 
 Run the Dashboard
 

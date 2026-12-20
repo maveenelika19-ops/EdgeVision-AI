@@ -19,6 +19,18 @@ app_backup.py
 # YOLO model weights
 *.pt
 
+# Locally generated accelerated model files (GPU/driver specific)
+models/optimized/
+*.onnx
+*.engine
+onnxruntime_profile*.json
+
+# Local test, backup, cache, and model-download artifacts
+backups/
+runs/
+tmp/
+.deepface/
+
 # Uploaded and processed videos
 *.mp4
 *.avi
@@ -40,3 +52,15 @@ data/alert_history.csv
 data/location_alert_history.csv
 data/detection_history.csv
 data/database_errors.log
+
+# Local working copies, backups, generated reports and demonstration media
+* - Copy.*
+* - Copy/
+*.backup-*
+app_before_optimization.py
+output/
+outputs/
+
+# Local operational data can contain camera details, account hashes and face records
+data/
+!data/.gitkeep

@@ -1,0 +1,9 @@
+# AMD Windows local acceleration add-on.
+# First install requirements.txt, then install this file.
+# Do not install the regular onnxruntime package in this environment.
+onnxruntime-directml==1.24.4
+scipy>=1.15
+scikit-image>=0.25
+
+# InsightFace is installed with --no-deps by tools/install_amd_insightface.ps1.
+# This avoids its normal-onnxruntime dependency replacing DirectML.

@@ -1,3 +1,56 @@
+import os
+import html
+import hashlib
+import hmac
+import secrets
+
+
+def configure_directml_runtime():
+    """Route ONNX models through AMD DirectML in the Streamlit app process."""
+    if os.getenv("YOLO_USE_DIRECTML") != "1":
+        return
+    # Keep Ultralytics from replacing DirectML with the regular onnxruntime
+    # package while a live camera page is loading its ONNX model.
+    os.environ["YOLO_AUTOINSTALL"] = "False"
+    import onnxruntime as ort
+    from ultralytics.nn.backends import onnx as ultralytics_onnx
+    from ultralytics.utils import checks as ultralytics_checks
+
+    original_check_requirements = ultralytics_checks.check_requirements
+
+    def contains_onnx_runtime_requirement(value):
+        if isinstance(value, (list, tuple, set)):
+            return any(contains_onnx_runtime_requirement(item) for item in value)
+        return "onnxruntime" in str(value).lower()
+
+    def directml_safe_check_requirements(requirements, *args, **kwargs):
+        # DirectML supplies the same import module as onnxruntime. Never let
+        # Ultralytics replace it with the CPU/GPU package during live inference.
+        if contains_onnx_runtime_requirement(requirements):
+            return True
+        return original_check_requirements(requirements, *args, **kwargs)
+
+    # Ultralytics imports this function both directly in its ONNX backend and
+    # through ultralytics.utils.checks. Patch both references for newer builds.
+    ultralytics_checks.check_requirements = directml_safe_check_requirements
+    ultralytics_onnx.check_requirements = directml_safe_check_requirements
+    original_session = ort.InferenceSession
+
+    class DirectMLSession(original_session):
+        def __init__(self, path_or_bytes, sess_options=None, providers=None, provider_options=None, **kwargs):
+            if str(path_or_bytes).lower().endswith(".onnx"):
+                sess_options = ort.SessionOptions()
+                sess_options.enable_mem_pattern = False
+                sess_options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+                providers = ["DmlExecutionProvider", "CPUExecutionProvider"]
+                provider_options = None
+            super().__init__(path_or_bytes, sess_options, providers, provider_options, **kwargs)
+
+    ort.InferenceSession = DirectMLSession
+
+
+configure_directml_runtime()
+
 import streamlit as st
 from ultralytics import YOLO
 from PIL import Image
@@ -6,7 +59,6 @@ import pandas as pd
 from collections import Counter, deque
 import cv2
 import tempfile
-import os
 import json
 import re
 import subprocess
@@ -26,7 +78,7 @@ from cryptography.fernet import Fernet, InvalidToken
 
 # Configure dashboard
 st.set_page_config(
-    page_title="AI Object Detection",
+    page_title="EdgeVision AI",
     page_icon="🤖",
     layout="wide"
 )
@@ -34,11 +86,25 @@ st.set_page_config(
 # Load YOLO only once
 @st.cache_resource
 def load_model(model_path):
+    """Load a YOLO model from PyTorch, ONNX, or TensorRT Engine format."""
     return YOLO(model_path)
 
 VEHICLE_CLASSES = ["bicycle", "car", "motorcycle", "bus", "truck"]
 LIVE_DETECTION_CLASSES = ["person", *VEHICLE_CLASSES]
+OFFICE_CAMERA_PURPOSES = [
+    "General monitoring",
+    "Main entrance - attendance and visitors",
+    "Reception - visitor area",
+    "Office work area - smart zones",
+    "Corridor - movement and restricted door",
+    "Parking or gate - vehicles and people",
+    "Server or store room - restricted entry",
+    "Meeting room - occupancy",
+    "Emergency exit - access alert",
+]
+MONITORING_PRESETS = ["Custom settings", "Entrance and Attendance", "Parking and Gate", "Office Work Zone", "Restricted Room"]
 PROJECT_DIRECTORY = Path(__file__).resolve().parent
+OPTIMIZED_MODEL_DIRECTORY = PROJECT_DIRECTORY / "models" / "optimized"
 load_dotenv(PROJECT_DIRECTORY / ".env")
 HISTORY_FILE = PROJECT_DIRECTORY / "data" / "detection_history.csv"
 LOCATION_ALERT_HISTORY_FILE = PROJECT_DIRECTORY / "data" / "location_alert_history.csv"
@@ -47,13 +113,92 @@ CAMERA_KEY_FILE = PROJECT_DIRECTORY / "data" / "cctv_camera.key"
 BACKUP_KEY_FILE = PROJECT_DIRECTORY / "data" / "cctv_backup.key"
 DATABASE_ERROR_FILE = PROJECT_DIRECTORY / "data" / "database_errors.log"
 ALERT_HISTORY_FILE = PROJECT_DIRECTORY / "data" / "alert_history.csv"
+INCIDENT_RULES_FILE = PROJECT_DIRECTORY / "data" / "incident_rules.json"
 DATABASE_FILE = PROJECT_DIRECTORY / "data" / "cctv_database.db"
 DEFAULT_RECORDING_DIRECTORY = Path(os.getenv("CCTV_RECORDING_DIRECTORY", r"C:\CCTV_Recordings"))
 DEFAULT_BACKUP_DIRECTORY = Path(os.getenv("CCTV_BACKUP_DIRECTORY", r"C:\CCTV_Backup"))
 CCTV_MANAGER_CACHE_VERSION = "safety-hardening-v7"
 KNOWN_FACES_DIRECTORY = PROJECT_DIRECTORY / "data" / "known_faces"
 KNOWN_FACES_FILE = KNOWN_FACES_DIRECTORY / "faces.json"
+USER_ACCOUNTS_FILE = PROJECT_DIRECTORY / "data" / "user_accounts.json"
 os.environ.setdefault("DEEPFACE_HOME", str(PROJECT_DIRECTORY))
+
+
+def hash_password(password, salt=None):
+    """Create a salted password hash; passwords are never saved in plain text."""
+    salt = salt or secrets.token_hex(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 200_000).hex()
+    return salt, digest
+
+
+def load_user_accounts():
+    if not USER_ACCOUNTS_FILE.exists():
+        return []
+    try:
+        accounts = json.loads(USER_ACCOUNTS_FILE.read_text(encoding="utf-8"))
+        return accounts if isinstance(accounts, list) else []
+    except (OSError, json.JSONDecodeError):
+        return []
+
+
+def save_user_accounts(accounts):
+    USER_ACCOUNTS_FILE.parent.mkdir(exist_ok=True)
+    USER_ACCOUNTS_FILE.write_text(json.dumps(accounts, indent=2), encoding="utf-8")
+
+
+def verify_user_password(username, password):
+    for account in load_user_accounts():
+        if account.get("username", "").casefold() == username.casefold() and account.get("active", True):
+            _, digest = hash_password(password, account.get("salt", ""))
+            if hmac.compare_digest(digest, account.get("password_hash", "")):
+                return {"username": account["username"], "role": account.get("role", "Viewer")}
+    return None
+
+
+def require_dashboard_login():
+    """Show a local first-run setup or sign-in screen before allowing dashboard access."""
+    if os.getenv("DASHBOARD_LOGIN_REQUIRED", "0").strip().lower() not in {"1", "true", "yes"}:
+        return {"username": "Temporary Local Admin", "role": "Admin"}
+    if st.session_state.get("dashboard_user"):
+        return st.session_state["dashboard_user"]
+    accounts = load_user_accounts()
+    if not accounts:
+        st.title("Set up dashboard administrator")
+        st.info("Create the first local Admin account. Passwords are stored only as salted hashes on this computer.")
+        with st.form("first_admin_setup"):
+            username = st.text_input("Admin username")
+            password = st.text_input("Admin password", type="password")
+            confirm_password = st.text_input("Confirm password", type="password")
+            create_admin = st.form_submit_button("Create Admin Account", type="primary")
+        if create_admin:
+            if len(username.strip()) < 3 or len(password) < 8:
+                st.error("Use a username of at least 3 characters and a password of at least 8 characters.")
+            elif password != confirm_password:
+                st.error("Passwords do not match.")
+            else:
+                salt, password_hash = hash_password(password)
+                save_user_accounts([{
+                    "username": username.strip(), "role": "Admin", "salt": salt,
+                    "password_hash": password_hash, "active": True,
+                    "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                }])
+                st.session_state["dashboard_user"] = {"username": username.strip(), "role": "Admin"}
+                st.rerun()
+        st.stop()
+
+    st.title("Dashboard Sign In")
+    with st.form("dashboard_login"):
+        username = st.text_input("Username")
+        password = st.text_input("Password", type="password")
+        sign_in = st.form_submit_button("Sign In", type="primary")
+    if sign_in:
+        account = verify_user_password(username.strip(), password)
+        if account:
+            st.session_state["dashboard_user"] = account
+            st.rerun()
+        else:
+            st.error("Incorrect username or password, or the account is disabled.")
+    st.stop()
 
 
 def boxes_to_dataframe(results, class_names):
@@ -133,6 +278,18 @@ def initialize_cctv_database():
                 known_faces TEXT,
                 location TEXT
             );
+            CREATE TABLE IF NOT EXISTS camera_attendance (
+                attendance_date TEXT NOT NULL,
+                person_name TEXT NOT NULL,
+                first_seen_at TEXT NOT NULL,
+                first_camera TEXT,
+                first_location TEXT,
+                last_seen_at TEXT NOT NULL,
+                last_camera TEXT,
+                last_location TEXT,
+                match_count INTEGER NOT NULL DEFAULT 1,
+                PRIMARY KEY (attendance_date, person_name)
+            );
             CREATE TABLE IF NOT EXISTS system_events (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 occurred_at TEXT NOT NULL,
@@ -145,8 +302,14 @@ def initialize_cctv_database():
             );
         """)
         connection.execute(
+            "ALTER TABLE recordings ADD COLUMN sha256_hash TEXT"
+        ) if "sha256_hash" not in {row[1] for row in connection.execute("PRAGMA table_info(recordings)")} else None
+        connection.execute(
+            "ALTER TABLE recordings ADD COLUMN hash_status TEXT DEFAULT 'Pending'"
+        ) if "hash_status" not in {row[1] for row in connection.execute("PRAGMA table_info(recordings)")} else None
+        connection.execute(
             "INSERT OR REPLACE INTO schema_metadata (key, value) VALUES (?, ?)",
-            ("schema_version", "2"),
+            ("schema_version", "3"),
         )
 
 
@@ -170,6 +333,38 @@ def sync_cameras_to_database(cameras):
         log_database_error("sync cameras", error)
 
 
+def record_camera_attendance(person_name, camera_name, location):
+    """Save one consented person's daily first and latest confirmed camera recognition."""
+    now = datetime.now()
+    attendance_date = now.strftime("%Y-%m-%d")
+    timestamp = now.strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        with database_connection() as connection:
+            row = connection.execute(
+                "SELECT first_seen_at FROM camera_attendance WHERE attendance_date=? AND person_name=?",
+                (attendance_date, person_name),
+            ).fetchone()
+            if row is None:
+                connection.execute(
+                    """INSERT INTO camera_attendance
+                    (attendance_date, person_name, first_seen_at, first_camera, first_location,
+                     last_seen_at, last_camera, last_location, match_count)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)""",
+                    (attendance_date, person_name, timestamp, camera_name, location, timestamp, camera_name, location),
+                )
+                return "Check-in"
+            connection.execute(
+                """UPDATE camera_attendance
+                SET last_seen_at=?, last_camera=?, last_location=?, match_count=match_count + 1
+                WHERE attendance_date=? AND person_name=?""",
+                (timestamp, camera_name, location, attendance_date, person_name),
+            )
+            return "Last seen updated"
+    except sqlite3.Error as error:
+        log_database_error("record camera attendance", error)
+        return None
+
+
 def save_recording_to_database(camera_name, file_path):
     try:
         with database_connection() as connection:
@@ -187,11 +382,38 @@ def close_recording_in_database(file_path):
         size = path.stat().st_size if path.exists() else 0
         with database_connection() as connection:
             connection.execute(
-                "UPDATE recordings SET ended_at=?, status=?, file_size_bytes=? WHERE file_path=?",
-                (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "Saved", size, str(path)),
+                "UPDATE recordings SET ended_at=?, status=?, file_size_bytes=?, hash_status=? WHERE file_path=?",
+                (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "Saved", size, "Pending", str(path)),
             )
+        Thread(target=hash_recording_in_background, args=(path,), daemon=True).start()
     except (OSError, sqlite3.Error) as error:
         log_database_error("close recording", error)
+
+
+def calculate_sha256(file_path):
+    digest = hashlib.sha256()
+    with Path(file_path).open("rb") as evidence_file:
+        for block in iter(lambda: evidence_file.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def hash_recording_in_background(file_path):
+    """Hash completed evidence after the writer is closed, without blocking a camera reader."""
+    try:
+        evidence_hash = calculate_sha256(file_path)
+        with database_connection() as connection:
+            connection.execute(
+                "UPDATE recordings SET sha256_hash=?, hash_status=? WHERE file_path=?",
+                (evidence_hash, "Verified", str(file_path)),
+            )
+    except (OSError, sqlite3.Error) as error:
+        try:
+            with database_connection() as connection:
+                connection.execute("UPDATE recordings SET hash_status=? WHERE file_path=?", ("Hash failed", str(file_path)))
+        except sqlite3.Error:
+            pass
+        log_database_error("evidence hash", error)
 
 
 def remove_recording_from_database(file_path):
@@ -313,11 +535,26 @@ class LiveEventLog:
     def __init__(self):
         self.lock = Lock()
         self.events = []
+        self.next_event_id = 1
 
     def add(self, event):
         with self.lock:
+            event = dict(event)
+            event.setdefault("Event ID", self.next_event_id)
+            event.setdefault("Status", "New")
+            self.next_event_id += 1
             self.events.append(event)
             del self.events[:-100]
+
+    def acknowledge(self, event_id, status, username):
+        with self.lock:
+            for event in self.events:
+                if event.get("Event ID") == event_id:
+                    event["Status"] = status
+                    event["Updated by"] = username
+                    event["Updated at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                    return True
+        return False
 
     def clear(self):
         with self.lock:
@@ -331,6 +568,71 @@ class LiveEventLog:
 @st.cache_resource
 def get_live_event_log():
     return LiveEventLog()
+
+
+class AppearanceContinuityLog:
+    """Short-lived, non-biometric appearance clues for operator review across cameras."""
+    def __init__(self):
+        self.lock = Lock()
+        self.observations = []
+
+    def compare_and_add(self, camera_name, track_id, descriptor):
+        now = time.perf_counter()
+        with self.lock:
+            self.observations = [item for item in self.observations if now - item["seen_at"] <= 300]
+            candidates = [item for item in self.observations if item["camera"] != camera_name]
+            best = None
+            if candidates:
+                best = max(candidates, key=lambda item: float(cv2.compareHist(descriptor, item["descriptor"], cv2.HISTCMP_CORREL)))
+                score = float(cv2.compareHist(descriptor, best["descriptor"], cv2.HISTCMP_CORREL))
+                if score < 0.88:
+                    best = None
+            self.observations = [
+                item for item in self.observations
+                if not (item["camera"] == camera_name and item["track_id"] == track_id)
+            ]
+            self.observations.append({
+                "camera": camera_name, "track_id": track_id, "descriptor": descriptor.copy(), "seen_at": now,
+            })
+            del self.observations[:-200]
+            return (best, score) if best is not None else (None, None)
+
+
+@st.cache_resource
+def get_appearance_continuity_log():
+    return AppearanceContinuityLog()
+
+
+def person_appearance_descriptor(frame, box):
+    """Create a coarse clothing/body colour descriptor; not a face or identity embedding."""
+    x1, y1, x2, y2 = [int(value) for value in box]
+    height, width = frame.shape[:2]
+    x1, x2 = max(0, x1), min(width, x2)
+    y1, y2 = max(0, y1), min(height, y2)
+    crop = frame[y1:y2, x1:x2]
+    if crop.size == 0 or crop.shape[0] < 30 or crop.shape[1] < 20:
+        return None
+    body_crop = crop[crop.shape[0] // 3:, :]
+    hsv = cv2.cvtColor(cv2.resize(body_crop, (48, 72)), cv2.COLOR_BGR2HSV)
+    descriptor = cv2.calcHist([hsv], [0, 1], None, [12, 12], [0, 180, 0, 256])
+    return cv2.normalize(descriptor, descriptor).astype("float32")
+
+
+def show_smooth_http_camera_preview(stream_url, height=280):
+    """Render an HTTP/MJPEG camera stream directly in the browser at its native frame rate."""
+    if not stream_url.lower().startswith(("http://", "https://")):
+        st.caption("Smooth preview requires an HTTP/MJPEG URL. RTSP still uses the AI monitoring view.")
+        return
+    safe_url = html.escape(stream_url, quote=True)
+    import streamlit.components.v1 as components
+
+    components.html(
+        f'''<div style="background:#111;border-radius:6px;overflow:hidden;height:{height}px;display:flex;align-items:center;justify-content:center">
+              <img src="{safe_url}" alt="Live camera stream" style="width:100%;height:100%;object-fit:contain" />
+            </div>''',
+        height=height,
+        scrolling=False,
+    )
 
 
 class AlertSnapshotGallery:
@@ -357,6 +659,203 @@ def get_alert_snapshot_gallery():
     return AlertSnapshotGallery()
 
 
+def browser_preview_path(video_file):
+    video_file = Path(video_file)
+    return video_file.with_name(f"{video_file.stem}_web.mp4")
+
+
+def create_browser_preview(video_file):
+    """Create an H.264 MP4 that Chromium can reliably play inside Streamlit."""
+    source = Path(video_file)
+    target = browser_preview_path(source)
+    if target.is_file() and target.stat().st_size > 0:
+        return target, None
+    if not source.is_file():
+        return None, "The selected recording file no longer exists."
+    try:
+        ffmpeg_executable = imageio_ffmpeg.get_ffmpeg_exe()
+        command = [
+            ffmpeg_executable, "-y", "-i", str(source),
+            "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+            "-movflags", "+faststart", "-an", str(target),
+        ]
+        completed = subprocess.run(
+            command,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            timeout=600,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if completed.returncode != 0 or not target.is_file():
+            error = completed.stderr.decode("utf-8", errors="replace")[-300:]
+            return None, f"Could not create browser preview: {error or 'FFmpeg failed'}"
+        return target, None
+    except (OSError, subprocess.SubprocessError) as error:
+        return None, f"Could not create browser preview: {error}"
+
+
+def normalize_smart_zones(zones):
+    """Return safe, persistent zone definitions stored with a CCTV camera."""
+    normalized = []
+    for index, zone in enumerate(zones or []):
+        if not isinstance(zone, dict):
+            continue
+        x_range = zone.get("x", [0, 100])
+        y_range = zone.get("y", [0, 100])
+        if not (isinstance(x_range, (list, tuple)) and isinstance(y_range, (list, tuple)) and len(x_range) == 2 and len(y_range) == 2):
+            continue
+        left, right = sorted((max(0, min(100, int(x_range[0]))), max(0, min(100, int(x_range[1])))))
+        top, bottom = sorted((max(0, min(100, int(y_range[0]))), max(0, min(100, int(y_range[1])))))
+        if left == right or top == bottom:
+            continue
+        normalized.append({
+            "name": str(zone.get("name") or f"Zone {index + 1}").strip()[:40],
+            "enabled": bool(zone.get("enabled", True)),
+            "x": [left, right],
+            "y": [top, bottom],
+        })
+    return normalized[:6]
+
+
+def draw_smart_zone_overlay(frame, zones, person_tracks, feed, current_time, inactive_after_seconds):
+    """Draw zones and return human-readable states plus first-time away alerts."""
+    frame_height, frame_width = frame.shape[:2]
+    states, new_alerts = [], []
+    for index, zone in enumerate(zones):
+        if not zone["enabled"]:
+            continue
+        zone_id = f"{index}:{zone['name']}"
+        left, right = int(frame_width * zone["x"][0] / 100), int(frame_width * zone["x"][1] / 100)
+        top, bottom = int(frame_height * zone["y"][0] / 100), int(frame_height * zone["y"][1] / 100)
+        occupants = [
+            track for track in person_tracks
+            if left <= track["center"][0] <= right and top <= track["center"][1] <= bottom
+        ]
+        state = feed.smart_zone_state.setdefault(zone_id, {
+            "last_occupied": current_time,
+            "has_been_occupied": False,
+            "away_alerted": False,
+        })
+        if occupants:
+            state.update({"last_occupied": current_time, "has_been_occupied": True, "away_alerted": False})
+            status, color = f"OCCUPIED ({len(occupants)})", (0, 180, 0)
+        elif state["has_been_occupied"]:
+            away_for = current_time - state["last_occupied"]
+            if away_for >= inactive_after_seconds:
+                status, color = f"AWAY {int(away_for)}s", (0, 0, 255)
+                if not state["away_alerted"]:
+                    new_alerts.append(f"Zone {zone['name']} away")
+                    state["away_alerted"] = True
+            else:
+                status, color = f"EMPTY {int(away_for)}s", (0, 165, 255)
+        else:
+            status, color = "EMPTY", (170, 170, 170)
+        cv2.rectangle(frame, (left, top), (right, bottom), color, 2)
+        cv2.putText(
+            frame, f"{zone['name']}: {status}", (left + 5, max(20, top + 20)),
+            cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 2,
+        )
+        states.append(f"{zone['name']}: {status}")
+    return states, new_alerts
+
+
+def detect_possible_phone_use(frame, person_tracks, phone_boxes, feed, current_time, confirmation_seconds):
+    """Associate a detected phone with a tracked person over time; this is not a behaviour classifier."""
+    active_keys, confirmed = set(), []
+    for phone_x1, phone_y1, phone_x2, phone_y2, phone_confidence in phone_boxes:
+        phone_center_x, phone_center_y = (phone_x1 + phone_x2) / 2, (phone_y1 + phone_y2) / 2
+        candidate = None
+        for person in person_tracks:
+            x1, y1, x2, y2 = person["box"]
+            width, height = x2 - x1, y2 - y1
+            expanded = (x1 - width * 0.15, y1 - height * 0.15, x2 + width * 0.15, y2 + height * 0.15)
+            if expanded[0] <= phone_center_x <= expanded[2] and expanded[1] <= phone_center_y <= expanded[3]:
+                candidate = person
+                break
+        if candidate is None:
+            continue
+        person_key = candidate["track_id"] if candidate["track_id"] is not None else f"area-{int(candidate['center'][0] / 80)}-{int(candidate['center'][1] / 80)}"
+        active_keys.add(person_key)
+        started_at = feed.phone_usage_started_at.setdefault(person_key, current_time)
+        if current_time - started_at >= confirmation_seconds:
+            confirmed.append((candidate, (phone_x1, phone_y1, phone_x2, phone_y2), phone_confidence))
+    for person_key in list(feed.phone_usage_started_at):
+        if person_key not in active_keys:
+            del feed.phone_usage_started_at[person_key]
+    for person, phone_box, phone_confidence in confirmed:
+        x1, y1, x2, y2 = map(int, person["box"])
+        px1, py1, px2, py2 = map(int, phone_box)
+        person_label = f"POSSIBLE PHONE USE · ID {person['track_id']}" if person["track_id"] is not None else "POSSIBLE PHONE USE"
+        cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 0, 255), 3)
+        cv2.rectangle(frame, (px1, py1), (px2, py2), (0, 0, 255), 2)
+        cv2.putText(frame, person_label, (x1, max(20, y1 - 8)), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (0, 0, 255), 2)
+    return confirmed
+
+
+def update_entry_exit_counter(frame, tracked_objects, feed, current_time, orientation, position_percent):
+    """Count one tracked object once as it crosses a configurable line in either direction."""
+    frame_height, frame_width = frame.shape[:2]
+    is_horizontal = orientation == "Horizontal line (top to bottom)"
+    line_position = int((frame_height if is_horizontal else frame_width) * position_percent / 100)
+    if is_horizontal:
+        cv2.line(frame, (0, line_position), (frame_width, line_position), (255, 255, 0), 2)
+    else:
+        cv2.line(frame, (line_position, 0), (line_position, frame_height), (255, 255, 0), 2)
+    cv2.putText(
+        frame, f"ENTRY / EXIT LINE  IN {feed.entry_count}  OUT {feed.exit_count}", (12, max(24, line_position - 8) if is_horizontal else 26),
+        cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 0), 2,
+    )
+    events = []
+    for item in tracked_objects:
+        if item["track_id"] is None:
+            continue
+        key = (item["class_name"], item["track_id"])
+        current_coordinate = item["center"][1] if is_horizontal else item["center"][0]
+        previous_coordinate = feed.line_track_positions.get(key)
+        feed.line_track_positions[key] = current_coordinate
+        if previous_coordinate is None or current_time - feed.line_last_cross_at.get(key, 0.0) < 2:
+            continue
+        crossed_forward = previous_coordinate < line_position <= current_coordinate
+        crossed_backward = previous_coordinate > line_position >= current_coordinate
+        if crossed_forward:
+            feed.entry_count += 1
+            feed.line_last_cross_at[key] = current_time
+            events.append(f"IN: {item['class_name']} #{item['track_id']}")
+        elif crossed_backward:
+            feed.exit_count += 1
+            feed.line_last_cross_at[key] = current_time
+            events.append(f"OUT: {item['class_name']} #{item['track_id']}")
+    return events
+
+
+def create_digital_zoom_preview(frame, box, zoom_factor):
+    """Create a padded digital crop around a detection without moving the physical camera."""
+    x1, y1, x2, y2 = map(int, box)
+    height, width = frame.shape[:2]
+    box_width, box_height = max(1, x2 - x1), max(1, y2 - y1)
+    crop_width, crop_height = int(box_width * zoom_factor), int(box_height * zoom_factor)
+    center_x, center_y = (x1 + x2) // 2, (y1 + y2) // 2
+    left = max(0, center_x - crop_width // 2)
+    top = max(0, center_y - crop_height // 2)
+    right = min(width, left + crop_width)
+    bottom = min(height, top + crop_height)
+    left = max(0, right - crop_width)
+    top = max(0, bottom - crop_height)
+    crop = frame[top:bottom, left:right]
+    return crop if crop.size else None
+
+
+def classify_cctv_alert_severity(alerts, camera):
+    """Return an operator-friendly severity for a CCTV alert without changing its trigger."""
+    alert_text = " ".join(str(alert).casefold() for alert in alerts)
+    purpose = str(camera.get("office_purpose", "")).casefold()
+    if "server" in purpose or "emergency" in purpose:
+        return "HIGH", (0, 0, 255)
+    if any(term in alert_text for term in ("unknown face", "restricted", "possible phone", "zone", "camera tamper")):
+        return "MEDIUM", (0, 165, 255)
+    return "LOW", (0, 255, 255)
+
+
 class CCTVFeed:
     """Continuously reads one saved network camera without blocking Streamlit."""
     def __init__(self, name, stream_url, recording_settings=None):
@@ -374,12 +873,23 @@ class CCTVFeed:
         self.last_face_request_time = 0.0
         self.last_unknown_face_time = 0.0
         self.first_seen_times = {}
+        self.smart_zone_state = {}
+        self.phone_usage_started_at = {}
+        self.attendance_last_recorded_at = {}
+        self.line_track_positions = {}
+        self.line_last_cross_at = {}
+        self.entry_count = 0
+        self.exit_count = 0
         self.face_worker = None
         self.face_detector = None
         self.recent_face_matches = []
         self.face_confirmation_counts = Counter()
         self.face_activity = []
-        self.pre_alert_frames = deque(maxlen=75)
+        self.face_tracks = {}
+        self.next_face_track_id = 1
+        self.recent_face_events = []
+        self.appearance_last_checked = {}
+        self.appearance_matches = []
         self.last_pre_alert_frame_at = 0.0
         self.alert_clip_last_frame_at = 0.0
         self.alert_clip_writer = None
@@ -389,6 +899,29 @@ class CCTVFeed:
         self.last_alert_clip_time = 0.0
         self.last_face_result_version = -1
         settings = recording_settings or {}
+        self.tamper_detection_enabled = bool(settings.get("tamper_detection_enabled", True))
+        self.tamper_dark_threshold = float(settings.get("tamper_dark_threshold", 18))
+        self.tamper_freeze_seconds = int(settings.get("tamper_freeze_seconds", 30))
+        self.alert_cooldown_seconds = int(settings.get("alert_cooldown_seconds", 60))
+        self.alert_cooldowns = {}
+        self.started_at = time.perf_counter()
+        self.frames_received = 0
+        self.last_frame_at = 0.0
+        self.measured_fps = 0.0
+        self.frame_brightness = 0.0
+        self.previous_health_frame = None
+        self.freeze_started_at = 0.0
+        self.tamper_status = "Normal"
+        self.reconnect_count = 0
+        self.alert_clip_fps = int(settings.get("alert_clip_fps", 10))
+        self.frame_rotation = int(settings.get("rotation", 0))
+        self.annotate_recordings = bool(settings.get("annotate_recordings", True))
+        self.pre_alert_frames = deque(maxlen=max(25, self.alert_clip_fps * 15))
+        self.latest_ai_overlay = {
+            "updated_at": 0.0, "objects": [], "faces": [], "alerts": [], "location": ""
+        }
+        self.last_alert_event_overlay = {"expires_at": 0.0, "objects": [], "faces": [], "alerts": []}
+        self.latest_confirmed_face_thumbnail = None
         self.recording_enabled = bool(settings.get("enabled", False))
         self.recording_directory = Path(settings.get("directory", DEFAULT_RECORDING_DIRECTORY))
         self.recording_fps = int(settings.get("fps", 10))
@@ -421,13 +954,16 @@ class CCTVFeed:
                     self._set_connection_state(False)
                     with self.lock:
                         self.error = "Camera offline. Retrying connection in 3 seconds..."
+                        self.reconnect_count += 1
                     camera.release()
                     camera = None
                     self.stop_event.wait(3)
                     continue
             success, frame = camera.read()
             if success:
+                frame = self._rotate_frame(frame)
                 self._set_connection_state(True)
+                self._update_stream_health(frame)
                 self._save_pre_alert_frame(frame)
                 self._write_alert_clip_frame(frame)
                 self._record_frame(frame)
@@ -438,6 +974,7 @@ class CCTVFeed:
                 self._set_connection_state(False)
                 with self.lock:
                     self.error = "Camera stream interrupted. Reconnecting in 3 seconds..."
+                    self.reconnect_count += 1
                 camera.release()
                 camera = None
                 self.stop_event.wait(3)
@@ -445,6 +982,55 @@ class CCTVFeed:
             camera.release()
         self._close_recording_writer()
         self._close_alert_clip_writer()
+
+    def _update_stream_health(self, frame):
+        """Track stream FPS and conservative lens-cover/frozen-stream indicators."""
+        now = time.perf_counter()
+        gray = cv2.resize(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), (160, 90))
+        brightness = float(gray.mean())
+        with self.lock:
+            if self.last_frame_at:
+                instant_fps = 1 / max(now - self.last_frame_at, 0.0001)
+                self.measured_fps = instant_fps if not self.measured_fps else (self.measured_fps * 0.85 + instant_fps * 0.15)
+            self.last_frame_at = now
+            self.frames_received += 1
+            self.frame_brightness = brightness
+            previous = self.previous_health_frame
+            identical_frame = previous is not None and float(cv2.absdiff(gray, previous).mean()) < 0.05
+            if identical_frame:
+                self.freeze_started_at = self.freeze_started_at or now
+            else:
+                self.freeze_started_at = 0.0
+            self.previous_health_frame = gray
+            if not self.tamper_detection_enabled:
+                self.tamper_status = "Disabled"
+            elif brightness < self.tamper_dark_threshold:
+                self.tamper_status = "Lens too dark or covered"
+            elif self.freeze_started_at and now - self.freeze_started_at >= self.tamper_freeze_seconds:
+                self.tamper_status = "Video frame appears frozen"
+            else:
+                self.tamper_status = "Normal"
+
+    def health_snapshot(self):
+        with self.lock:
+            return {
+                "fps": self.measured_fps,
+                "brightness": self.frame_brightness,
+                "frames": self.frames_received,
+                "uptime_seconds": max(0.0, time.perf_counter() - self.started_at),
+                "reconnects": self.reconnect_count,
+                "tamper_status": self.tamper_status,
+                "last_frame_age": max(0.0, time.perf_counter() - self.last_frame_at) if self.last_frame_at else None,
+            }
+
+    def _rotate_frame(self, frame):
+        if self.frame_rotation == 90:
+            return cv2.rotate(frame, cv2.ROTATE_90_CLOCKWISE)
+        if self.frame_rotation == 180:
+            return cv2.rotate(frame, cv2.ROTATE_180)
+        if self.frame_rotation == 270:
+            return cv2.rotate(frame, cv2.ROTATE_90_COUNTERCLOCKWISE)
+        return frame
 
     def _save_pre_alert_frame(self, frame):
         now = time.perf_counter()
@@ -464,12 +1050,99 @@ class CCTVFeed:
         self.last_alert_clip_time = now
         return True
 
+    def publish_ai_overlay(self, objects, faces, alerts, location):
+        """Publish current AI results for the recorder thread without sharing image buffers."""
+        with self.lock:
+            now = time.perf_counter()
+            self.latest_ai_overlay = {
+                "updated_at": now,
+                "objects": [dict(item) for item in objects],
+                "faces": [dict(item) for item in faces],
+                "alerts": list(alerts),
+                "location": location or self.camera_location,
+            }
+            # Keep a short copy of every alert (including operator-created incidents)
+            # so a newly opened evidence clip has context before the next AI pass.
+            if alerts:
+                self.last_alert_event_overlay = {
+                    "expires_at": now + 8.0,
+                    "objects": [dict(item) for item in objects],
+                    "faces": [dict(item) for item in faces],
+                    "alerts": list(alerts),
+                }
+
+    def publish_confirmed_face_thumbnail(self, face_crop, name, similarity, face_track_id):
+        with self.lock:
+            self.latest_confirmed_face_thumbnail = {
+                "expires_at": time.perf_counter() + 10.0,
+                "image": face_crop.copy(),
+                "label": f"{name} {similarity:.0%} | #{face_track_id}",
+            }
+
+    def confirmed_face_thumbnail(self):
+        with self.lock:
+            thumbnail = self.latest_confirmed_face_thumbnail
+            if not thumbnail or time.perf_counter() >= thumbnail["expires_at"]:
+                return None
+            return {"image": thumbnail["image"].copy(), "label": thumbnail["label"]}
+
+    def _draw_alert_overlay(self, frame):
+        """Burn the freshest AI labels into a downloaded alert-video frame."""
+        with self.lock:
+            overlay = dict(self.latest_ai_overlay)
+            overlay["objects"] = [dict(item) for item in overlay.get("objects", [])]
+            overlay["faces"] = [dict(item) for item in overlay.get("faces", [])]
+            retained_alert = dict(self.last_alert_event_overlay)
+            retained_alert["objects"] = [dict(item) for item in retained_alert.get("objects", [])]
+            retained_alert["faces"] = [dict(item) for item in retained_alert.get("faces", [])]
+        if time.perf_counter() < retained_alert.get("expires_at", 0.0):
+            if not overlay["objects"]:
+                overlay["objects"] = retained_alert["objects"]
+            if not overlay["faces"]:
+                overlay["faces"] = retained_alert["faces"]
+            if not overlay.get("alerts"):
+                overlay["alerts"] = retained_alert["alerts"]
+        annotated = frame.copy()
+        height, width = annotated.shape[:2]
+        cv2.rectangle(annotated, (0, 0), (width, 54), (20, 20, 20), -1)
+        title = f"{self.name} | {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
+        cv2.putText(annotated, title, (12, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (255, 255, 255), 2)
+        location = overlay.get("location", "")
+        if location:
+            cv2.putText(annotated, location, (12, 45), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 215, 255), 1)
+        if time.perf_counter() - overlay.get("updated_at", 0.0) > 3.0:
+            cv2.putText(annotated, "AI overlay waiting...", (max(12, width - 210), 45), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (0, 165, 255), 1)
+            return annotated
+        for item in overlay["objects"]:
+            x1, y1, x2, y2 = item["box"]
+            label = item["label"]
+            cv2.rectangle(annotated, (x1, y1), (x2, y2), (255, 170, 0), 2)
+            cv2.putText(annotated, label, (x1, max(72, y1 - 7)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 170, 0), 2)
+        for item in overlay["faces"]:
+            x1, y1, x2, y2 = item["box"]
+            color = item.get("color", (0, 170, 255))
+            cv2.rectangle(annotated, (x1, y1), (x2, y2), color, 2)
+            cv2.putText(annotated, item["label"], (x1, max(72, y1 - 7)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 2)
+        confirmed_thumbnail = self.confirmed_face_thumbnail()
+        if confirmed_thumbnail:
+            draw_confirmed_face_thumbnail(
+                annotated,
+                confirmed_thumbnail["image"],
+                confirmed_thumbnail["label"],
+            )
+        alerts = overlay.get("alerts", [])
+        if alerts:
+            cv2.putText(annotated, f"ALERT: {', '.join(sorted(set(alerts)))}", (12, min(height - 14, 80)), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 0, 255), 2)
+        return annotated
+
     def _close_alert_clip_writer(self):
         if self.alert_clip_writer is not None:
             self.alert_clip_writer.release()
             self.alert_clip_writer = None
         if self.alert_clip_file is not None:
-            close_recording_in_database(self.alert_clip_file)
+            completed_alert_file = self.alert_clip_file
+            close_recording_in_database(completed_alert_file)
+            Thread(target=create_browser_preview, args=(completed_alert_file,), daemon=True).start()
             self.alert_clip_file = None
         self.alert_clip_until = 0.0
 
@@ -483,12 +1156,12 @@ class CCTVFeed:
                 target_width = min(width, 640)
                 target_height = int(height * target_width / width) // 2 * 2
                 self.alert_clip_file = folder / f"alert_{datetime.now().strftime('%H-%M-%S')}.mp4"
-                writer = cv2.VideoWriter(str(self.alert_clip_file), cv2.VideoWriter_fourcc(*"mp4v"), 5, (target_width, target_height))
+                writer = cv2.VideoWriter(str(self.alert_clip_file), cv2.VideoWriter_fourcc(*"mp4v"), self.alert_clip_fps, (target_width, target_height))
                 if not writer.isOpened():
                     raise OSError("Windows could not create alert clip")
                 self.alert_clip_writer = writer
                 for buffered_frame in self.pre_alert_frames:
-                    clip_frame = cv2.resize(buffered_frame, (target_width, target_height))
+                    clip_frame = cv2.resize(self._draw_alert_overlay(buffered_frame), (target_width, target_height))
                     self.alert_clip_writer.write(clip_frame)
                 save_recording_to_database(self.name, self.alert_clip_file)
                 self.alert_clip_until = now + 30
@@ -497,11 +1170,11 @@ class CCTVFeed:
             if self.alert_clip_writer is not None:
                 if now >= self.alert_clip_until:
                     self._close_alert_clip_writer()
-                elif now - self.alert_clip_last_frame_at >= 0.2:
+                elif now - self.alert_clip_last_frame_at >= 1 / max(1, self.alert_clip_fps):
                     height, width = frame.shape[:2]
                     target_width = min(width, 1280)
                     target_height = int(height * target_width / width) // 2 * 2
-                    self.alert_clip_writer.write(cv2.resize(frame, (target_width, target_height)))
+                    self.alert_clip_writer.write(cv2.resize(self._draw_alert_overlay(frame), (target_width, target_height)))
                     self.alert_clip_last_frame_at = now
         except (OSError, cv2.error) as error:
             self.recording_error = f"Alert clip error: {error}"
@@ -536,7 +1209,9 @@ class CCTVFeed:
             self.recording_writer.release()
             self.recording_writer = None
         if self.recording_file is not None:
-            close_recording_in_database(self.recording_file)
+            completed_recording_file = self.recording_file
+            close_recording_in_database(completed_recording_file)
+            Thread(target=create_browser_preview, args=(completed_recording_file,), daemon=True).start()
             self.recording_file = None
 
     def _cleanup_old_recordings(self):
@@ -606,7 +1281,11 @@ class CCTVFeed:
             target_width = min(width, 1280)
             target_height = int(height * target_width / width)
             target_height -= target_height % 2
-            recording_frame = cv2.resize(frame, (target_width, target_height)) if (width, height) != (target_width, target_height) else frame
+            source_frame = self._draw_alert_overlay(frame) if self.annotate_recordings else frame
+            recording_frame = (
+                cv2.resize(source_frame, (target_width, target_height))
+                if (width, height) != (target_width, target_height) else source_frame
+            )
             self.recording_writer.write(recording_frame)
         except (OSError, cv2.error) as error:
             self.recording_error = f"Recording error: {error}"
@@ -638,13 +1317,27 @@ class CCTVFeedManager:
             desired_recording = bool(settings.get("enabled", False))
             desired_mode = settings.get("mode", "Continuous")
             desired_fps = int(settings.get("fps", 10))
+            desired_alert_clip_fps = int(settings.get("alert_clip_fps", 10))
+            desired_rotation = int(settings.get("rotation", 0))
+            desired_annotate_recordings = bool(settings.get("annotate_recordings", True))
             desired_status_email = bool(settings.get("status_email_enabled", False))
+            desired_tamper_detection = bool(settings.get("tamper_detection_enabled", True))
+            desired_tamper_dark_threshold = float(settings.get("tamper_dark_threshold", 18))
+            desired_tamper_freeze_seconds = int(settings.get("tamper_freeze_seconds", 30))
+            desired_alert_cooldown_seconds = int(settings.get("alert_cooldown_seconds", 60))
             if (
                 current and current.stream_url == camera["rtsp_url"]
                 and current.recording_enabled == desired_recording
                 and current.recording_mode == desired_mode
                 and current.recording_fps == desired_fps
+                and current.alert_clip_fps == desired_alert_clip_fps
+                and current.frame_rotation == desired_rotation
+                and current.annotate_recordings == desired_annotate_recordings
                 and current.status_email_enabled == desired_status_email
+                and current.tamper_detection_enabled == desired_tamper_detection
+                and current.tamper_dark_threshold == desired_tamper_dark_threshold
+                and current.tamper_freeze_seconds == desired_tamper_freeze_seconds
+                and current.alert_cooldown_seconds == desired_alert_cooldown_seconds
             ):
                 return
             if current:
@@ -872,6 +1565,123 @@ def create_detection_pdf(results, class_names, annotated_image, report_title, kn
     return pdf_output.getvalue()
 
 
+def create_incident_report_pdf(incident, related_recording=None, operator_notes=""):
+    """Create a portable incident report from retained alert metadata, not a biometric conclusion."""
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.styles import getSampleStyleSheet
+    from reportlab.lib.units import inch
+    from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+
+    output = BytesIO()
+    document = SimpleDocTemplate(output, pagesize=A4, rightMargin=32, leftMargin=32, topMargin=34, bottomMargin=34)
+    styles = getSampleStyleSheet()
+    story = [
+        Paragraph("CCTV Incident Report", styles["Title"]),
+        Paragraph(f"Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}", styles["Normal"]),
+        Spacer(1, 14),
+    ]
+    details = [
+        ["Incident time", str(incident.get("Timestamp", incident.get("occurred_at", "—")))],
+        ["Camera", str(incident.get("Camera", incident.get("camera_name", "—")))],
+        ["Alert", str(incident.get("Alert", incident.get("alert_name", "—")))],
+        ["Known registered face", str(incident.get("Known face", incident.get("known_faces", "—")))],
+        ["Location", str(incident.get("Location", incident.get("location", "—")))],
+        ["Operator notes", operator_notes.strip() or "None provided"],
+    ]
+    if related_recording:
+        details.extend([
+            ["Related recording", str(related_recording.get("file_path", "—"))],
+            ["Recording started", str(related_recording.get("started_at", "—"))],
+        ])
+    table = Table(details, colWidths=[1.55 * inch, 5.55 * inch])
+    table.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (0, -1), colors.HexColor("#1f4e78")),
+        ("TEXTCOLOR", (0, 0), (0, -1), colors.white),
+        ("GRID", (0, 0), (-1, -1), 0.5, colors.grey),
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("PADDING", (0, 0), (-1, -1), 7),
+    ]))
+    story.extend([table, Spacer(1, 16)])
+    story.append(Paragraph(
+        "Review note: object alerts and appearance-continuity clues are automated observations. "
+        "They require human verification and must not be used as identity proof.", styles["Italic"]
+    ))
+    document.build(story)
+    return output.getvalue()
+
+
+def create_incident_case_zip(incident, incident_pdf, related_recording=None, operator_notes=""):
+    """Package an incident's portable report and evidence metadata without loading huge video into RAM."""
+    output = BytesIO()
+    incident_time = pd.to_datetime(incident.get("Timestamp", incident.get("occurred_at", datetime.now())))
+    evidence_lines = [
+        "Evidence integrity manifest",
+        f"Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+        f"incident_report.pdf  SHA-256  {hashlib.sha256(incident_pdf).hexdigest()}",
+    ]
+    with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("incident_report.pdf", incident_pdf)
+        archive.writestr("incident_metadata.csv", pd.DataFrame([incident]).to_csv(index=False))
+        archive.writestr("operator_notes.txt", operator_notes.strip() or "No operator notes were provided.")
+        if related_recording:
+            recording_path = Path(related_recording.get("file_path", ""))
+            database_hash = related_recording.get("sha256_hash") or "Pending / unavailable"
+            evidence_lines.append(f"{recording_path.name or 'related_video'}  SHA-256  {database_hash}")
+            if recording_path.is_file() and recording_path.stat().st_size <= 150 * 1024 * 1024:
+                archive.write(recording_path, arcname=f"evidence/{recording_path.name}")
+            elif recording_path:
+                archive.writestr(
+                    "evidence/related_recording_reference.txt",
+                    f"Video was not embedded because it exceeds 150 MB or is no longer available.\n"
+                    f"Path: {recording_path}\nSHA-256: {database_hash}\n",
+                )
+        archive.writestr("evidence_hashes.txt", "\n".join(evidence_lines) + "\n")
+        archive.writestr(
+            "README.txt",
+            "This bundle contains automated CCTV evidence metadata. Verify all automated detections through human review.\n",
+        )
+    return output.getvalue(), incident_time.strftime("%Y%m%d_%H%M%S")
+
+
+def create_attendance_pdf(attendance_rows, attendance_date):
+    """Create a concise daily attendance report from consented camera-recognition records."""
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.styles import getSampleStyleSheet
+    from reportlab.lib.units import inch
+    from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+
+    pdf_output = BytesIO()
+    document = SimpleDocTemplate(pdf_output, pagesize=A4, rightMargin=28, leftMargin=28, topMargin=32, bottomMargin=32)
+    styles = getSampleStyleSheet()
+    rows = attendance_rows.copy()
+    story = [
+        Paragraph("Camera Attendance Report", styles["Title"]),
+        Paragraph(f"Date: {attendance_date} · Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}", styles["Normal"]),
+        Spacer(1, 12),
+        Paragraph(f"Registered people checked in: {len(rows)}", styles["Heading3"]),
+        Spacer(1, 8),
+    ]
+    table_rows = [["Person", "Check-in", "Last seen", "Entry camera", "Matches"]]
+    for _, row in rows.iterrows():
+        table_rows.append([
+            str(row.get("Person", "-")), str(row.get("Check-in", "-")), str(row.get("Last seen", "-")),
+            str(row.get("Entry camera", "-")), str(row.get("Confirmed matches", "-")),
+        ])
+    report_table = Table(table_rows, colWidths=[1.25 * inch, 1.35 * inch, 1.35 * inch, 1.55 * inch, 0.75 * inch])
+    report_table.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1f4e78")),
+        ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+        ("GRID", (0, 0), (-1, -1), 0.35, colors.grey),
+        ("PADDING", (0, 0), (-1, -1), 5),
+        ("FONTSIZE", (0, 0), (-1, -1), 8),
+    ]))
+    story.append(report_table)
+    document.build(story)
+    return pdf_output.getvalue()
+
+
 def save_detection_history(detection_table, source):
     if detection_table.empty:
         return
@@ -983,6 +1793,49 @@ def load_alert_history():
         return pd.read_csv(ALERT_HISTORY_FILE)
     except (OSError, pd.errors.EmptyDataError):
         return pd.DataFrame()
+
+
+def load_incident_rules():
+    if not INCIDENT_RULES_FILE.exists():
+        return []
+    try:
+        rules = json.loads(INCIDENT_RULES_FILE.read_text(encoding="utf-8"))
+        return rules if isinstance(rules, list) else []
+    except (OSError, json.JSONDecodeError):
+        return []
+
+
+def save_incident_rules(rules):
+    INCIDENT_RULES_FILE.parent.mkdir(exist_ok=True)
+    INCIDENT_RULES_FILE.write_text(json.dumps(rules, indent=2), encoding="utf-8")
+
+
+def is_rule_time_active(rule):
+    try:
+        start = datetime.strptime(rule.get("start", "00:00"), "%H:%M").time()
+        end = datetime.strptime(rule.get("end", "23:59"), "%H:%M").time()
+    except ValueError:
+        return True
+    now = datetime.now().time()
+    return start <= now <= end if start <= end else now >= start or now <= end
+
+
+def matching_incident_rules(rules, camera_name, alerts):
+    alert_text = " ".join(str(alert).casefold() for alert in alerts)
+    matches = []
+    for rule in rules:
+        if not rule.get("enabled", True) or not is_rule_time_active(rule):
+            continue
+        if rule.get("camera", "All cameras") not in {"All cameras", camera_name}:
+            continue
+        trigger = rule.get("trigger", "Any configured alert")
+        trigger_matches = (
+            trigger == "Any configured alert"
+            or trigger.casefold() in alert_text
+        )
+        if trigger_matches:
+            matches.append(rule)
+    return matches
 
 
 def is_alert_schedule_active(enabled, start_time, end_time):
@@ -1103,12 +1956,21 @@ def load_face_detector():
 
 @st.cache_resource(show_spinner=False)
 def load_insightface_detector():
-    """Load the advanced local detector only when a basic detector needs help."""
+    """Load InsightFace with DirectML when it is available on Windows."""
     from insightface.app import FaceAnalysis
+    try:
+        import onnxruntime as ort
+        available = ort.get_available_providers()
+        providers = [
+            provider for provider in ("DmlExecutionProvider", "CPUExecutionProvider")
+            if provider in available
+        ]
+    except ImportError:
+        providers = ["CPUExecutionProvider"]
 
     detector = FaceAnalysis(
         name="buffalo_s",
-        providers=["CPUExecutionProvider"],
+        providers=providers,
     )
     detector.prepare(ctx_id=0, det_size=(320, 320))
     return detector
@@ -1131,11 +1993,35 @@ def insightface_embedding(image_bgr):
     if not faces:
         raise ValueError("No usable face found by the advanced detector")
     face = max(faces, key=lambda candidate: float(candidate.bbox[2] - candidate.bbox[0]) * float(candidate.bbox[3] - candidate.bbox[1]))
+    return normalized_insightface_embedding(face)
+
+
+def normalized_insightface_embedding(face):
+    """Return a normalized embedding from an already detected InsightFace face."""
     embedding = getattr(face, "normed_embedding", None)
     if embedding is None:
         embedding = np.asarray(face.embedding, dtype=np.float32)
         embedding /= max(float(np.linalg.norm(embedding)), 1e-12)
     return np.asarray(embedding, dtype=np.float32)
+
+
+def match_known_insightface_embedding(embedding, known_faces, minimum_similarity=0.52):
+    """Compare an InsightFace embedding without trying to detect the face again."""
+    best_match = None
+    best_score = -1.0
+    for known_face in known_faces:
+        if known_face.get("insightface_model") != "buffalo_s":
+            continue
+        reference = np.asarray(known_face.get("insightface_embedding", []), dtype=np.float32)
+        if reference.shape != embedding.shape or not reference.size:
+            continue
+        score = float(np.dot(embedding, reference) / max(float(np.linalg.norm(reference)), 1e-12))
+        if score > best_score:
+            best_match, best_score = known_face, score
+    advanced_threshold = min(0.60, max(0.40, 0.40 + (minimum_similarity - 0.40) * 0.67))
+    if best_match and best_score >= advanced_threshold:
+        return best_match["name"], best_score
+    return None
 
 
 def save_known_faces(faces):
@@ -1156,7 +2042,7 @@ def face_embedding(image_bgr, enforce_detection=True):
     return np.asarray(representation[0]["embedding"], dtype=np.float32)
 
 
-def match_known_face(face_bgr, known_faces, minimum_similarity=0.72):
+def match_known_face(face_bgr, known_faces, minimum_similarity=0.52):
     """Match a detected face against locally registered people only."""
     if not known_faces:
         return None
@@ -1165,19 +2051,11 @@ def match_known_face(face_bgr, known_faces, minimum_similarity=0.72):
     # in lighting, pose, hairstyle, and expression.
     try:
         advanced_embedding = insightface_embedding(face_bgr)
-        best_advanced_match = None
-        best_advanced_score = -1.0
-        for known_face in known_faces:
-            if known_face.get("insightface_model") != "buffalo_s":
-                continue
-            reference = np.asarray(known_face.get("insightface_embedding", []), dtype=np.float32)
-            if reference.shape != advanced_embedding.shape or not reference.size:
-                continue
-            score = float(np.dot(advanced_embedding, reference) / max(float(np.linalg.norm(reference)), 1e-12))
-            if score > best_advanced_score:
-                best_advanced_match, best_advanced_score = known_face, score
-        if best_advanced_match and best_advanced_score >= 0.48:
-            return best_advanced_match["name"], best_advanced_score
+        advanced_match = match_known_insightface_embedding(
+            advanced_embedding, known_faces, minimum_similarity
+        )
+        if advanced_match:
+            return advanced_match
     except Exception:
         pass
 
@@ -1218,7 +2096,7 @@ def match_known_face(face_bgr, known_faces, minimum_similarity=0.72):
 def recognize_known_faces_in_frame(
     image_bgr,
     known_faces,
-    minimum_similarity=0.72,
+    minimum_similarity=0.52,
     annotated_image_bgr=None,
 ):
     """Annotate consented, registered faces found in one image or video frame."""
@@ -1226,11 +2104,22 @@ def recognize_known_faces_in_frame(
         return annotated_image_bgr if annotated_image_bgr is not None else image_bgr, []
 
     annotated = annotated_image_bgr.copy() if annotated_image_bgr is not None else image_bgr.copy()
-    faces = detect_low_quality_faces(image_bgr)
+    # Use embeddings from the initial InsightFace detection whenever possible.
+    # This avoids a fragile second detector pass on an already cropped face.
+    insightface_faces = detect_insightface_faces(image_bgr)
+    if insightface_faces:
+        faces = insightface_faces
+    else:
+        faces = [(*location, None) for location in detect_low_quality_faces(image_bgr)]
     matches = []
-    for x, y, width, height in faces:
-        face_crop = image_bgr[y:y + height, x:x + width]
-        match = match_known_face(face_crop, known_faces, minimum_similarity)
+    for x, y, width, height, detected_embedding in faces:
+        if detected_embedding is not None:
+            match = match_known_insightface_embedding(
+                detected_embedding, known_faces, minimum_similarity
+            )
+        else:
+            face_crop = image_bgr[y:y + height, x:x + width]
+            match = match_known_face(face_crop, known_faces, minimum_similarity)
         if not match:
             continue
         name, similarity = match
@@ -1307,6 +2196,25 @@ def detect_low_quality_faces(image_bgr):
     return []
 
 
+def detect_insightface_faces(image_bgr):
+    """Return face locations and embeddings from one detector pass for live matching."""
+    try:
+        faces = load_insightface_detector().get(image_bgr)
+        return [
+            (
+                int(face.bbox[0]),
+                int(face.bbox[1]),
+                int(face.bbox[2] - face.bbox[0]),
+                int(face.bbox[3] - face.bbox[1]),
+                normalized_insightface_embedding(face),
+            )
+            for face in faces
+            if face.bbox[2] > face.bbox[0] and face.bbox[3] > face.bbox[1]
+        ]
+    except Exception:
+        return []
+
+
 def draw_face_locations(image_bgr, face_locations):
     """Draw non-identifying face locations on an already annotated image."""
     annotated = image_bgr.copy()
@@ -1321,6 +2229,92 @@ def draw_face_locations(image_bgr, face_locations):
             (255, 170, 0),
             2,
         )
+    return annotated
+
+
+def cctv_face_quality(image_bgr, x, y, width, height):
+    """Return a clear, local quality decision before face matching is attempted."""
+    if min(width, height) < 60:
+        return False, 0, "face too small"
+    face_crop = image_bgr[y:y + height, x:x + width]
+    if face_crop.size == 0:
+        return False, 0, "invalid face crop"
+    grayscale = cv2.cvtColor(face_crop, cv2.COLOR_BGR2GRAY)
+    brightness = float(grayscale.mean())
+    sharpness = float(cv2.Laplacian(grayscale, cv2.CV_64F).var())
+    brightness_score = max(0.0, 100.0 - abs(brightness - 135.0) * 0.9)
+    sharpness_score = min(100.0, sharpness / 1.2)
+    score = int(round(0.45 * brightness_score + 0.55 * sharpness_score))
+    if brightness < 40:
+        return False, score, "too dark"
+    if brightness > 230:
+        return False, score, "too bright"
+    if sharpness < 35:
+        return False, score, "too blurry"
+    return True, score, "ready"
+
+
+def _box_iou(first, second):
+    first_x, first_y, first_width, first_height = first
+    second_x, second_y, second_width, second_height = second
+    left, top = max(first_x, second_x), max(first_y, second_y)
+    right = min(first_x + first_width, second_x + second_width)
+    bottom = min(first_y + first_height, second_y + second_height)
+    intersection = max(0, right - left) * max(0, bottom - top)
+    union = first_width * first_height + second_width * second_height - intersection
+    return intersection / union if union else 0.0
+
+
+def assign_cctv_face_track_ids(feed, face_regions, now):
+    """Give nearby face boxes stable, temporary IDs without identifying a person."""
+    feed.face_tracks = {
+        track_id: track for track_id, track in feed.face_tracks.items()
+        if now - track["last_seen"] <= 2.0
+    }
+    used_track_ids = set()
+    tracked_regions = []
+    for x, y, width, height, embedding in face_regions:
+        box = (x, y, width, height)
+        candidates = [
+            (track_id, _box_iou(box, track["box"]))
+            for track_id, track in feed.face_tracks.items()
+            if track_id not in used_track_ids
+        ]
+        track_id, overlap = max(candidates, key=lambda item: item[1], default=(None, 0.0))
+        if track_id is None or overlap < 0.25:
+            track_id = feed.next_face_track_id
+            feed.next_face_track_id += 1
+            feed.face_tracks[track_id] = {"box": box, "last_seen": now, "best_quality": 0}
+        else:
+            feed.face_tracks[track_id]["box"] = box
+            feed.face_tracks[track_id]["last_seen"] = now
+        used_track_ids.add(track_id)
+        tracked_regions.append((x, y, width, height, embedding, track_id))
+    return tracked_regions
+
+
+def draw_confirmed_face_thumbnail(image_bgr, face_crop, label):
+    """Show the latest consented, confirmed face crop at the right of a CCTV frame."""
+    if face_crop is None or face_crop.size == 0:
+        return image_bgr
+    annotated = image_bgr
+    height, width = annotated.shape[:2]
+    thumbnail_size = min(96, max(56, width // 7))
+    thumbnail = cv2.resize(face_crop, (thumbnail_size, thumbnail_size), interpolation=cv2.INTER_CUBIC)
+    left = max(6, width - thumbnail_size - 12)
+    top = min(max(62, height // 12), max(6, height - thumbnail_size - 32))
+    cv2.rectangle(annotated, (left - 3, top - 3), (left + thumbnail_size + 3, top + thumbnail_size + 25), (20, 20, 20), -1)
+    annotated[top:top + thumbnail_size, left:left + thumbnail_size] = thumbnail
+    cv2.rectangle(annotated, (left, top), (left + thumbnail_size, top + thumbnail_size), (0, 255, 0), 2)
+    cv2.putText(
+        annotated,
+        label[:28],
+        (left, min(height - 8, top + thumbnail_size + 17)),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.43,
+        (0, 255, 0),
+        1,
+    )
     return annotated
 
 
@@ -1351,16 +2345,8 @@ def select_face_locations_for_people(face_locations, results, class_names):
 
 def validate_registration_photo(image_bgr, allow_low_quality=False):
     """Return a clear reason when an enrollment photo is unsuitable for matching."""
-    detector = load_face_detector()
-    if detector.empty():
-        return "Face detector is unavailable."
     gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
-    faces = detector.detectMultiScale(
-        gray,
-        scaleFactor=1.1,
-        minNeighbors=8,
-        minSize=(35, 35) if allow_low_quality else (60, 60),
-    )
+    faces = detect_low_quality_faces(image_bgr)
     if len(faces) == 0:
         return "No clear face was found."
     if len(faces) > 1:
@@ -1399,7 +2385,7 @@ class KnownFaceRecognitionWorker:
         self.latest_match = None
         self.result_version = 0
 
-    def request(self, face_bgr, known_faces, center, minimum_similarity=0.72):
+    def request(self, face_bgr, known_faces, center, minimum_similarity=0.52):
         with self.lock:
             if self.busy:
                 return
@@ -1407,6 +2393,22 @@ class KnownFaceRecognitionWorker:
 
         def run_match():
             match = match_known_face(face_bgr.copy(), known_faces, minimum_similarity)
+            with self.lock:
+                self.latest_match = (*match, *center) if match else None
+                self.result_version += 1
+                self.busy = False
+
+        Thread(target=run_match, daemon=True).start()
+
+    def request_embedding(self, embedding, known_faces, center, minimum_similarity=0.52):
+        """Match an embedding produced by the live detector without a second crop detection."""
+        with self.lock:
+            if self.busy:
+                return
+            self.busy = True
+
+        def run_match():
+            match = match_known_insightface_embedding(embedding, known_faces, minimum_similarity)
             with self.lock:
                 self.latest_match = (*match, *center) if match else None
                 self.result_version += 1
@@ -1472,15 +2474,22 @@ def show_zoomable_image(image, caption, key):
 
         st.image(image, caption=f"Zoomed view — {zoom_level:.2f}x", use_container_width=True)
 
-# Main heading
-st.title("🤖 Real-Time Object Detection Dashboard")
+# Authentication runs before any live camera, face, or recording page is shown.
+dashboard_user = require_dashboard_login()
 
-st.write("AI-powered object detection using YOLO and Streamlit.")
+# Main heading
+st.title("🛡️ EdgeVision AI")
+
+st.write("Intelligent CCTV monitoring, tracking and evidence management using edge AI.")
 
 st.divider()
 
 # Sidebar navigation
 st.sidebar.title("Project Menu")
+st.sidebar.caption(f"Signed in: **{dashboard_user['username']}** · {dashboard_user['role']}")
+if st.sidebar.button("Log out"):
+    st.session_state.pop("dashboard_user", None)
+    st.rerun()
 
 theme_mode = st.sidebar.selectbox(
     "Dashboard Theme",
@@ -1513,30 +2522,57 @@ model_paths = {
     "YOLO11 Medium (Accurate)": "yolo11m.pt",
 }
 
-option = st.sidebar.selectbox(
-    "Select an option",
-    [
-        "Home",
-        "Detection History",
-        "Alert Map & Location History",
-        "Alert History Search",
-        "CCTV Database",
-        "System Health",
-        "Recorded Video Playback",
-        "Camera Test",
-        "Incident Timeline",
-        "Live Camera Map",
-        "Multi-CCTV Camera Manager",
-        "Live Multi-CCTV Detection",
-        "Object Detection",
-        "Vehicle Detection",
-        "Face and Emotion Detection",
-        "Known Face Registration",
-        "3D Face Mesh and Head Pose",
-        "Live Webcam Detection",
-        "Object Tracking",
-    ]
+# Optimized files are optional. The app remains usable on CPU and on Streamlit
+# Cloud, where TensorRT and NVIDIA CUDA are not available.
+runtime_choice = st.sidebar.selectbox(
+    "Inference runtime",
+    ["PyTorch (.pt) - compatible", "ONNX - optimized local", "TensorRT (.engine) - NVIDIA GPU"],
+    help="ONNX and TensorRT must first be exported locally using tools/export_optimized_models.py.",
 )
+import torch
+import importlib.util
+
+if runtime_choice == "TensorRT (.engine) - NVIDIA GPU":
+    if not torch.cuda.is_available() or importlib.util.find_spec("tensorrt") is None:
+        st.sidebar.warning("TensorRT is unavailable. Switching to ONNX when it is exported.")
+        runtime_choice = "ONNX - optimized local"
+base_model_path = model_paths[model_label]
+model_stem = Path(base_model_path).stem
+runtime_model_paths = {
+    "ONNX - optimized local": OPTIMIZED_MODEL_DIRECTORY / ("yolo11n_320.onnx" if model_stem == "yolo11n" else f"{model_stem}.onnx"),
+    "TensorRT (.engine) - NVIDIA GPU": OPTIMIZED_MODEL_DIRECTORY / f"{model_stem}.engine",
+}
+selected_model_path = base_model_path
+if runtime_choice in runtime_model_paths:
+    optimized_path = runtime_model_paths[runtime_choice]
+    if optimized_path.exists():
+        selected_model_path = str(optimized_path)
+        st.sidebar.success(f"Using {optimized_path.name}")
+    else:
+        st.sidebar.warning(f"{optimized_path.name} is not exported yet. Using PyTorch model.")
+
+admin_options = [
+    "Home", "Detection History", "Alert Map & Location History", "Alert History Search",
+    "Camera Attendance", "CCTV Database", "System Health", "Recorded Video Playback",
+    "Camera Test", "Incident Timeline", "Live Camera Map", "Multi-CCTV Camera Manager",
+    "Live Multi-CCTV Detection", "Object Detection", "Vehicle Detection", "Face and Emotion Detection",
+    "Known Face Registration", "3D Face Mesh and Head Pose", "Live Webcam Detection", "Object Tracking",
+    "User Management",
+]
+security_options = [
+    "Home", "Detection History", "Alert Map & Location History", "Alert History Search",
+    "Camera Attendance", "System Health", "Recorded Video Playback", "Camera Test",
+    "Incident Timeline", "Live Camera Map", "Live Multi-CCTV Detection", "Live Webcam Detection",
+]
+viewer_options = [
+    "Home", "Camera Attendance", "Recorded Video Playback", "Incident Timeline", "Live Camera Map",
+]
+role_options = {
+    "Admin": admin_options,
+    "Security": security_options,
+    "Viewer": viewer_options,
+}
+option = st.sidebar.selectbox("Select an option", role_options.get(dashboard_user["role"], viewer_options))
 
 # Do not occupy memory with YOLO while the user is only viewing records,
 # registering faces, or configuring settings.
@@ -1550,7 +2586,7 @@ model_required_pages = {
     "Object Tracking",
 }
 if option in model_required_pages:
-    model = load_model(model_paths[model_label])
+    model = load_model(selected_model_path)
 
 # HOME PAGE
 if option == "Home":
@@ -1679,6 +2715,16 @@ elif option == "Multi-CCTV Camera Manager":
             ["Same Wi-Fi / Local Network", "Remote Private VPN"],
             help="Choose Remote Private VPN only when the phone and dashboard are on different networks.",
         )
+        camera_purpose = st.selectbox(
+            "Office camera purpose",
+            OFFICE_CAMERA_PURPOSES,
+            help="Choose what this camera is intended to monitor. This does not enable face recognition automatically.",
+        )
+        camera_monitoring_preset = st.selectbox(
+            "Saved monitoring preset",
+            MONITORING_PRESETS,
+            help="This preset is saved with the camera and can be loaded quickly in Live Multi-CCTV Detection.",
+        )
         camera_name = st.text_input("Camera name", placeholder="Example: Main Gate Camera")
         camera_location = st.text_input("Camera fixed location", placeholder="Example: East Gudladona - Main Gate")
         camera_coordinates = st.text_input("Camera GPS coordinates (optional)", placeholder="Example: 14.465556, 80.379640")
@@ -1719,6 +2765,8 @@ elif option == "Multi-CCTV Camera Manager":
                 "name": camera_name.strip(),
                 "type": camera_type,
                 "network_mode": camera_network_mode,
+                "office_purpose": camera_purpose,
+                "monitoring_preset": camera_monitoring_preset,
                 "location": camera_location.strip(),
                 "coordinates": camera_coordinates.strip(),
                 "alert_zone_enabled": new_zone_enabled,
@@ -1738,6 +2786,8 @@ elif option == "Multi-CCTV Camera Manager":
                 "Camera": camera.get("name", ""),
                 "Type": camera.get("type", "IP CCTV Camera (RTSP)"),
                 "Network": camera.get("network_mode", "Same Wi-Fi / Local Network"),
+                "Purpose": camera.get("office_purpose", "General monitoring"),
+                "Saved preset": camera.get("monitoring_preset", "Custom settings"),
                 "Fixed Location": camera.get("location", ""),
                 "RTSP Address": mask_camera_url(camera.get("rtsp_url", "")),
                 "Added": camera.get("added_at", ""),
@@ -1748,6 +2798,67 @@ elif option == "Multi-CCTV Camera Manager":
         if st.button("Encrypt Saved Camera Addresses"):
             save_cctv_cameras(cameras)
             st.success("Saved camera addresses are now encrypted locally.")
+
+        st.subheader("Smart Zone Monitoring Setup")
+        st.caption("Create up to six named areas per camera, such as Reception, Desk 1, Gate, or Entry Lane. Zones use tracked people; they do not infer whether someone is actually working.")
+        smart_zone_camera_name = st.selectbox(
+            "Camera to configure zones",
+            [camera["name"] for camera in cameras],
+            key="smart_zone_camera_name",
+        )
+        smart_zone_camera = next(camera for camera in cameras if camera["name"] == smart_zone_camera_name)
+        existing_smart_zones = normalize_smart_zones(smart_zone_camera.get("smart_zones", []))
+        with st.form("smart_zone_configuration"):
+            smart_zones_enabled = st.checkbox(
+                "Enable smart zones for this camera",
+                value=bool(smart_zone_camera.get("smart_zones_enabled", False)),
+            )
+            smart_zone_count = st.slider(
+                "Number of zones", 1, 6, max(1, len(existing_smart_zones)),
+            )
+            configured_smart_zones = []
+            for zone_index in range(smart_zone_count):
+                previous_zone = existing_smart_zones[zone_index] if zone_index < len(existing_smart_zones) else {
+                    "name": f"Zone {zone_index + 1}", "enabled": True, "x": [0, 100], "y": [0, 100]
+                }
+                st.markdown(f"**Zone {zone_index + 1}**")
+                zone_name = st.text_input(
+                    f"Zone {zone_index + 1} name", value=previous_zone["name"], key=f"smart_zone_name_{zone_index}",
+                )
+                zone_enabled = st.checkbox(
+                    f"Use {zone_name or f'Zone {zone_index + 1}'}", value=previous_zone["enabled"], key=f"smart_zone_enabled_{zone_index}",
+                )
+                zone_x = st.slider(
+                    f"{zone_name or f'Zone {zone_index + 1}'} horizontal range (%)", 0, 100, tuple(previous_zone["x"]),
+                    key=f"smart_zone_x_{zone_index}",
+                )
+                zone_y = st.slider(
+                    f"{zone_name or f'Zone {zone_index + 1}'} vertical range (%)", 0, 100, tuple(previous_zone["y"]),
+                    key=f"smart_zone_y_{zone_index}",
+                )
+                configured_smart_zones.append({"name": zone_name, "enabled": zone_enabled, "x": list(zone_x), "y": list(zone_y)})
+            save_smart_zones = st.form_submit_button("Save Smart Zones")
+        if save_smart_zones:
+            validated_zones = normalize_smart_zones(configured_smart_zones)
+            zone_names = [zone["name"].casefold() for zone in validated_zones if zone["enabled"]]
+            if smart_zones_enabled and (not validated_zones or len(zone_names) != len(set(zone_names))):
+                st.warning("Give every enabled zone a unique name and a non-empty area.")
+            else:
+                updated_cameras = []
+                for camera in cameras:
+                    if camera["name"] == smart_zone_camera_name:
+                        updated_cameras.append({
+                            **camera,
+                            "smart_zones_enabled": smart_zones_enabled,
+                            "smart_zones": validated_zones,
+                            "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                        })
+                    else:
+                        updated_cameras.append(camera)
+                save_cctv_cameras(updated_cameras)
+                get_cctv_feed_manager(CCTV_MANAGER_CACHE_VERSION).stop_all()
+                st.success("Smart zones saved. Start monitoring again to apply them.")
+                st.rerun()
 
         st.subheader("Edit Saved Camera")
         camera_to_edit_name = st.selectbox(
@@ -1769,6 +2880,20 @@ elif option == "Multi-CCTV Camera Manager":
                 ["Same Wi-Fi / Local Network", "Remote Private VPN"],
                 index=1 if camera_to_edit.get("network_mode") == "Remote Private VPN" else 0,
                 key="edited_camera_network",
+            )
+            edited_purpose = st.selectbox(
+                "Office camera purpose",
+                OFFICE_CAMERA_PURPOSES,
+                index=OFFICE_CAMERA_PURPOSES.index(camera_to_edit.get("office_purpose", "General monitoring"))
+                if camera_to_edit.get("office_purpose", "General monitoring") in OFFICE_CAMERA_PURPOSES else 0,
+                key="edited_camera_purpose",
+            )
+            edited_monitoring_preset = st.selectbox(
+                "Saved monitoring preset",
+                MONITORING_PRESETS,
+                index=MONITORING_PRESETS.index(camera_to_edit.get("monitoring_preset", "Custom settings"))
+                if camera_to_edit.get("monitoring_preset", "Custom settings") in MONITORING_PRESETS else 0,
+                key="edited_camera_monitoring_preset",
             )
             edited_name = st.text_input("Camera name", value=camera_to_edit.get("name", ""), key="edited_camera_name")
             edited_location = st.text_input("Camera fixed location", value=camera_to_edit.get("location", ""), key="edited_camera_location")
@@ -1803,6 +2928,8 @@ elif option == "Multi-CCTV Camera Manager":
                             "name": edited_name.strip(),
                             "type": edited_type,
                             "network_mode": edited_network_mode,
+                            "office_purpose": edited_purpose,
+                            "monitoring_preset": edited_monitoring_preset,
                             "location": edited_location.strip(),
                             "coordinates": edited_coordinates.strip(),
                             "alert_zone_enabled": edited_zone_enabled,
@@ -1849,6 +2976,150 @@ elif option == "Alert History Search":
             filtered_alerts = filtered_alerts[filtered_alerts["Timestamp"].dt.date.between(selected_dates[0], selected_dates[1])]
         st.dataframe(filtered_alerts, use_container_width=True, hide_index=True)
         st.download_button("Download Filtered Alert History (CSV)", filtered_alerts.to_csv(index=False).encode("utf-8"), "alert_history.csv", "text/csv")
+        if not filtered_alerts.empty:
+            st.subheader("Incident Report")
+            selected_incident_index = st.selectbox(
+                "Select alert for PDF report",
+                filtered_alerts.index.tolist(),
+                format_func=lambda index: (
+                    f"{filtered_alerts.loc[index, 'Timestamp']} · "
+                    f"{filtered_alerts.loc[index, 'Camera']} · {filtered_alerts.loc[index, 'Alert']}"
+                ),
+                key="incident_report_alert_v1",
+            )
+            incident_notes = st.text_area("Operator notes for this report", key="incident_report_notes_v1")
+            selected_incident = filtered_alerts.loc[selected_incident_index].to_dict()
+            related_recording = None
+            try:
+                with database_connection() as connection:
+                    incident_recordings = pd.read_sql_query(
+                        "SELECT camera_name, started_at, ended_at, file_path, sha256_hash, hash_status FROM recordings WHERE status='Saved' AND camera_name=? ORDER BY started_at DESC",
+                        connection, params=(selected_incident["Camera"],),
+                    )
+                if not incident_recordings.empty:
+                    incident_time = pd.to_datetime(selected_incident["Timestamp"])
+                    incident_recordings["started_at"] = pd.to_datetime(incident_recordings["started_at"])
+                    incident_recordings["time_gap"] = (incident_recordings["started_at"] - incident_time).abs()
+                    closest_recording = incident_recordings.sort_values("time_gap").iloc[0]
+                    if closest_recording["time_gap"] <= pd.Timedelta(hours=2):
+                        related_recording = closest_recording.to_dict()
+            except (sqlite3.Error, pd.errors.DatabaseError):
+                related_recording = None
+            if related_recording:
+                st.caption(f"Related camera recording: {related_recording['file_path']}")
+            else:
+                st.caption("No completed recording was indexed within two hours of this alert.")
+            incident_pdf = create_incident_report_pdf(selected_incident, related_recording, incident_notes)
+            st.caption(f"PDF SHA-256: `{hashlib.sha256(incident_pdf).hexdigest()}`")
+            st.download_button(
+                "Download Incident PDF Report",
+                data=incident_pdf,
+                file_name=f"incident_report_{pd.to_datetime(selected_incident['Timestamp']).strftime('%Y%m%d_%H%M%S')}.pdf",
+                mime="application/pdf",
+            )
+            case_key = f"incident_case_{selected_incident_index}"
+            if st.button("Prepare Case ZIP Bundle", key="prepare_incident_case_zip_v1"):
+                with st.spinner("Building evidence bundle..."):
+                    incident_case_zip, incident_case_stamp = create_incident_case_zip(
+                        selected_incident, incident_pdf, related_recording, incident_notes
+                    )
+                st.session_state[case_key] = (incident_case_zip, incident_case_stamp)
+            if case_key in st.session_state:
+                incident_case_zip, incident_case_stamp = st.session_state[case_key]
+                st.download_button(
+                    "Download Case ZIP Bundle",
+                    data=incident_case_zip,
+                    file_name=f"incident_case_{incident_case_stamp}.zip",
+                    mime="application/zip",
+                    help="Includes the PDF, metadata, notes, evidence hashes, and the related video if it is available and no larger than 150 MB.",
+                )
+
+elif option == "Camera Attendance":
+
+    st.header("Camera Attendance")
+    st.caption("Displays attendance from consented, registered-face matches at the selected entry camera. It is not an employment-performance score.")
+    try:
+        with database_connection() as connection:
+            attendance_rows = pd.read_sql_query(
+                "SELECT * FROM camera_attendance ORDER BY attendance_date DESC, first_seen_at ASC", connection
+            )
+    except sqlite3.Error as error:
+        log_database_error("load camera attendance", error)
+        attendance_rows = pd.DataFrame()
+        st.error("Could not load camera attendance.")
+    if attendance_rows.empty:
+        st.info("No camera attendance has been recorded. Enable face recognition and Camera Attendance on an entry camera.")
+    else:
+        attendance_rows["attendance_date"] = pd.to_datetime(attendance_rows["attendance_date"]).dt.date
+        selected_attendance_date = st.date_input(
+            "Attendance date", value=attendance_rows["attendance_date"].max(),
+            min_value=attendance_rows["attendance_date"].min(), max_value=attendance_rows["attendance_date"].max(),
+        )
+        visible_attendance = attendance_rows[attendance_rows["attendance_date"] == selected_attendance_date].copy()
+        visible_attendance = visible_attendance.rename(columns={
+            "person_name": "Person", "first_seen_at": "Check-in", "first_camera": "Entry camera",
+            "first_location": "Entry location", "last_seen_at": "Last seen", "last_camera": "Last camera",
+            "last_location": "Last location", "match_count": "Confirmed matches",
+        })
+        attendance_one, attendance_two, attendance_three = st.columns(3)
+        attendance_one.metric("Checked in", len(visible_attendance))
+        attendance_two.metric("First check-in", visible_attendance["Check-in"].min() if not visible_attendance.empty else "—")
+        attendance_three.metric("Latest seen", visible_attendance["Last seen"].max() if not visible_attendance.empty else "—")
+        st.dataframe(visible_attendance.drop(columns=["attendance_date"]), use_container_width=True, hide_index=True)
+        st.download_button(
+            "Download Attendance CSV", visible_attendance.to_csv(index=False).encode("utf-8"),
+            f"camera_attendance_{selected_attendance_date}.csv", "text/csv",
+        )
+        st.download_button(
+            "Download Daily Attendance PDF", create_attendance_pdf(visible_attendance, selected_attendance_date),
+            f"camera_attendance_{selected_attendance_date}.pdf", "application/pdf",
+        )
+
+elif option == "User Management":
+
+    st.header("User Management")
+    st.caption("Admin-only local accounts. Passwords are stored as salted hashes, not plain text.")
+    accounts = load_user_accounts()
+    with st.form("create_dashboard_user"):
+        new_username = st.text_input("New username")
+        new_role = st.selectbox("Role", ["Admin", "Security", "Viewer"])
+        new_password = st.text_input("Temporary password", type="password")
+        new_confirm_password = st.text_input("Confirm temporary password", type="password")
+        create_user = st.form_submit_button("Create User", type="primary")
+    if create_user:
+        existing_names = {account.get("username", "").casefold() for account in accounts}
+        if len(new_username.strip()) < 3 or len(new_password) < 8:
+            st.warning("Use a username of at least 3 characters and a password of at least 8 characters.")
+        elif new_password != new_confirm_password:
+            st.warning("Passwords do not match.")
+        elif new_username.strip().casefold() in existing_names:
+            st.warning("That username already exists.")
+        else:
+            salt, password_hash = hash_password(new_password)
+            accounts.append({
+                "username": new_username.strip(), "role": new_role, "salt": salt,
+                "password_hash": password_hash, "active": True,
+                "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            })
+            save_user_accounts(accounts)
+            st.success(f"Created {new_role} account for {new_username.strip()}.")
+            st.rerun()
+    if accounts:
+        st.subheader("Accounts")
+        account_table = pd.DataFrame([{
+            "Username": account.get("username", ""), "Role": account.get("role", "Viewer"),
+            "Status": "Active" if account.get("active", True) else "Disabled",
+            "Created": account.get("created_at", ""),
+        } for account in accounts])
+        st.dataframe(account_table, use_container_width=True, hide_index=True)
+        account_name = st.selectbox("Account to enable or disable", [account["username"] for account in accounts])
+        selected_account = next(account for account in accounts if account["username"] == account_name)
+        if account_name == dashboard_user["username"]:
+            st.caption("You cannot disable the account currently signed in.")
+        elif st.button("Disable account" if selected_account.get("active", True) else "Enable account"):
+            selected_account["active"] = not selected_account.get("active", True)
+            save_user_accounts(accounts)
+            st.rerun()
 
 elif option == "CCTV Database":
 
@@ -1942,17 +3213,48 @@ elif option == "Recorded Video Playback":
                 st.info("The database has no video files that are currently available on this computer.")
             else:
                 recordings["started_at"] = pd.to_datetime(recordings["started_at"])
-                filter_one, filter_two = st.columns(2)
+                filter_one, filter_two, filter_three = st.columns(3)
                 playback_camera = filter_one.selectbox("Camera", ["All cameras", *sorted(recordings["camera_name"].unique())])
                 available_dates = sorted(recordings["started_at"].dt.date.unique(), reverse=True)
                 playback_date = filter_two.selectbox("Recording date", ["All dates", *available_dates])
+                playback_ai_search = filter_three.text_input(
+                    "AI evidence search",
+                    help="Search saved alert objects, registered-face labels, locations, or camera names to narrow recordings.",
+                )
                 filtered_recordings = recordings.copy()
                 if playback_camera != "All cameras":
                     filtered_recordings = filtered_recordings[filtered_recordings["camera_name"] == playback_camera]
                 if playback_date != "All dates":
                     filtered_recordings = filtered_recordings[filtered_recordings["started_at"].dt.date == playback_date]
+                matching_alerts = pd.DataFrame()
+                if playback_ai_search.strip():
+                    try:
+                        with database_connection() as connection:
+                            matching_alerts = pd.read_sql_query(
+                                "SELECT occurred_at, camera_name, alert_name, known_faces, location FROM alert_events ORDER BY occurred_at DESC",
+                                connection,
+                            )
+                        searchable_alerts = matching_alerts[["camera_name", "alert_name", "known_faces", "location"]].fillna("").agg(" ".join, axis=1)
+                        matching_alerts = matching_alerts[searchable_alerts.str.contains(playback_ai_search.strip(), case=False, na=False)]
+                        camera_name_matches = filtered_recordings["camera_name"].astype(str).str.contains(playback_ai_search.strip(), case=False, na=False)
+                        if not matching_alerts.empty:
+                            alert_cameras = set(matching_alerts["camera_name"].dropna())
+                            filtered_recordings = filtered_recordings[
+                                camera_name_matches | filtered_recordings["camera_name"].isin(alert_cameras)
+                            ]
+                            st.caption("Matching AI alert evidence")
+                            st.dataframe(matching_alerts.head(25), use_container_width=True, hide_index=True)
+                        else:
+                            filtered_recordings = filtered_recordings[camera_name_matches]
+                    except (sqlite3.Error, pd.errors.DatabaseError):
+                        st.warning("AI alert search is unavailable because the local evidence database could not be read.")
+                if filtered_recordings.empty:
+                    st.info("No completed recordings match these filters. Try a different camera, date, or AI evidence term.")
+                    st.stop()
                 filtered_recordings["Size MB"] = (filtered_recordings["file_size_bytes"] / (1024 * 1024)).round(1)
-                st.dataframe(filtered_recordings[["camera_name", "started_at", "ended_at", "Size MB", "file_path"]], use_container_width=True, hide_index=True)
+                filtered_recordings["Integrity"] = filtered_recordings.get("hash_status", pd.Series("Pending", index=filtered_recordings.index)).fillna("Pending")
+                filtered_recordings["SHA-256"] = filtered_recordings.get("sha256_hash", pd.Series("—", index=filtered_recordings.index)).fillna("—").map(lambda value: value[:16] + "…" if value != "—" else value)
+                st.dataframe(filtered_recordings[["camera_name", "started_at", "ended_at", "Size MB", "Integrity", "SHA-256", "file_path"]], use_container_width=True, hide_index=True)
                 choices = filtered_recordings.index.tolist()
                 selected_recording = st.selectbox(
                     "Choose video to play",
@@ -1960,45 +3262,113 @@ elif option == "Recorded Video Playback":
                     format_func=lambda index: f"{filtered_recordings.loc[index, 'camera_name']} — {filtered_recordings.loc[index, 'started_at']}",
                 )
                 selected_file = filtered_recordings.loc[selected_recording, "file_path"]
-                st.video(selected_file)
-                selected_size = Path(selected_file).stat().st_size
-                if selected_size <= 200 * 1024 * 1024:
-                    with open(selected_file, "rb") as video_file:
-                        st.download_button("Download This Video", video_file.read(), Path(selected_file).name, "video/mp4")
+                source_file = Path(selected_file)
+                full_hash = filtered_recordings.loc[selected_recording].get("sha256_hash")
+                if full_hash:
+                    st.caption(f"Evidence SHA-256: `{full_hash}` · {filtered_recordings.loc[selected_recording].get('hash_status', 'Verified')}")
                 else:
-                    st.caption("This video is larger than 200 MB. Open it directly from the recording folder to avoid slowing the dashboard.")
+                    st.caption("Evidence hash is pending until this recording is finalized.")
+                if st.button("Verify Hash", key=f"verify_hash_{selected_recording}", disabled=not bool(full_hash)):
+                    with st.spinner("Calculating SHA-256 for the saved evidence file..."):
+                        current_hash = calculate_sha256(source_file)
+                    if hmac.compare_digest(str(full_hash), current_hash):
+                        st.success("Verified: this recording exactly matches its saved evidence hash.")
+                    else:
+                        st.error(
+                            "Hash mismatch: the current file differs from the saved evidence fingerprint. "
+                            "It may have been altered, replaced, or corrupted."
+                        )
+                preview_file = browser_preview_path(source_file)
+                if not preview_file.is_file():
+                    st.info("This older MP4 may use a browser-incompatible codec. Create an H.264 preview to play it here.")
+                    if st.button("Prepare browser playback", key=f"prepare_preview_{source_file.name}"):
+                        with st.spinner("Creating browser-compatible H.264 preview..."):
+                            created_preview, preview_error = create_browser_preview(source_file)
+                        if preview_error:
+                            st.error(preview_error)
+                        else:
+                            st.success("Browser playback version is ready.")
+                            st.rerun()
+                playback_file = preview_file if preview_file.is_file() else source_file
+                selected_size = playback_file.stat().st_size
+                if selected_size <= 100 * 1024 * 1024:
+                    with open(playback_file, "rb") as video_file:
+                        video_bytes = video_file.read()
+                    st.video(video_bytes, format="video/mp4")
+                    st.download_button("Download This Video", video_bytes, playback_file.name, "video/mp4")
+                else:
+                    st.video(str(playback_file))
+                    st.caption(
+                        "This video is larger than 100 MB, so it is streamed from the local recording path. "
+                        "Download remains optional."
+                    )
     except (OSError, sqlite3.Error, pd.errors.DatabaseError) as error:
         st.error(f"Could not load saved video: {error}")
 
 elif option == "Camera Test":
 
     st.header("Camera Test")
-    st.write("Check one camera connection, live frame, object detector, and face detector from one screen.")
+    st.write("Start a continuous preview to check one camera connection, object detection, and face detection.")
     test_cameras = load_cctv_cameras()
     if not test_cameras:
         st.info("Add a camera first in Multi-CCTV Camera Manager.")
     else:
         test_camera_name = st.selectbox("Camera", [camera["name"] for camera in test_cameras], key="camera_test_name")
-        if st.button("Run Camera Test", type="primary"):
+        test_control_start, test_control_stop = st.columns(2)
+        if test_control_start.button("Start Live Camera Test", type="primary", use_container_width=True):
             test_camera = next(camera for camera in test_cameras if camera["name"] == test_camera_name)
-            with st.spinner("Connecting to camera and testing detection..."):
-                capture = cv2.VideoCapture(test_camera["rtsp_url"])
-                received, test_frame = capture.read()
-                capture.release()
-                if not received or test_frame is None:
-                    st.error("Camera test failed: no frame received. Check the phone app, IP address, and Wi-Fi.")
-                else:
-                    face_detector = load_face_detector()
-                    faces = face_detector.detectMultiScale(cv2.cvtColor(enhance_low_light_image(test_frame), cv2.COLOR_BGR2GRAY), 1.05, 3, minSize=(30, 30))
-                    test_results = model(test_frame, conf=0.35, classes=class_ids_for_names(model.names, LIVE_DETECTION_CLASSES), verbose=False)
+            test_feed_manager = get_cctv_feed_manager(CCTV_MANAGER_CACHE_VERSION)
+            test_feed_manager.stop_except([test_camera_name])
+            test_feed_manager.start(test_camera)
+            st.session_state["active_camera_test_name"] = test_camera_name
+        if test_control_stop.button("Stop Live Camera Test", use_container_width=True):
+            test_feed_manager = get_cctv_feed_manager(CCTV_MANAGER_CACHE_VERSION)
+            active_test_name = st.session_state.pop("active_camera_test_name", None)
+            if active_test_name:
+                test_feed_manager.stop_except([])
+            st.rerun()
+
+        active_test_name = st.session_state.get("active_camera_test_name")
+        if active_test_name:
+            active_test_camera = next((camera for camera in test_cameras if camera["name"] == active_test_name), None)
+            if active_test_camera is None:
+                st.session_state.pop("active_camera_test_name", None)
+                st.warning("The selected test camera no longer exists.")
+            else:
+                test_feed_manager = get_cctv_feed_manager(CCTV_MANAGER_CACHE_VERSION)
+
+                @st.fragment(run_every=0.5)
+                def show_live_camera_test():
+                    feed = test_feed_manager.get(active_test_name)
+                    test_frame, test_error = feed.snapshot() if feed else (None, "Camera is not running")
+                    if test_frame is None:
+                        st.info(test_error or "Connecting to camera...")
+                        return
+                    face_detection_frame = enhance_low_light_image(test_frame)
+                    insightface_faces = detect_insightface_faces(face_detection_frame)
+                    faces = (
+                        [(x, y, width, height) for x, y, width, height, _ in insightface_faces]
+                        if insightface_faces else detect_low_quality_faces(face_detection_frame)
+                    )
+                    test_results = model(
+                        test_frame, conf=0.35,
+                        classes=class_ids_for_names(model.names, LIVE_DETECTION_CLASSES), verbose=False,
+                    )
                     metric_one, metric_two, metric_three = st.columns(3)
-                    metric_one.metric("Camera connection", "Passed")
+                    metric_one.metric("Camera connection", "Connected")
                     metric_two.metric("Live frame", f"{test_frame.shape[1]} × {test_frame.shape[0]}")
                     metric_three.metric("Faces found", len(faces))
                     annotated_test = test_results[0].plot()
                     for x, y, width, height in faces:
-                        cv2.rectangle(annotated_test, (x, y), (x + width, y + height), (255, 160, 0), 2)
-                    st.image(annotated_test, channels="BGR", caption="Object results with blue face-detection boxes", use_container_width=True)
+                        cv2.rectangle(annotated_test, (x, y), (x + width, y + height), (0, 170, 255), 2)
+                    st.image(
+                        annotated_test,
+                        channels="BGR",
+                        caption="Continuous camera preview with object and face detection",
+                        use_container_width=True,
+                    )
+
+                show_live_camera_test()
 
 elif option == "Incident Timeline":
 
@@ -2068,10 +3438,150 @@ elif option == "Live Multi-CCTV Detection":
     else:
         camera_names = [camera["name"] for camera in saved_cameras]
         selected_camera_names = st.multiselect(
-            "Choose cameras to monitor",
+            "Choose cameras to monitor (up to 10)",
             options=camera_names,
             default=camera_names[:1],
             key="live_cctv_cameras",
+            max_selections=10,
+        )
+        st.caption(
+            "Supports up to 10 registered cameras. For 6–10 cameras, use the Nano ONNX model and "
+            "Fast mode; known-face matching every 0.25 seconds is best kept to one or two cameras."
+        )
+        st.subheader("Camera Monitoring Overview")
+        selected_camera_details = [
+            camera for camera in saved_cameras if camera["name"] in selected_camera_names
+        ]
+        monitoring_groups = [
+            ("Entrance & Attendance", ("Main entrance",)),
+            ("Work Areas", ("Reception", "Office work area", "Meeting room", "General monitoring")),
+            ("Parking & Perimeter", ("Parking", "Corridor")),
+            ("Restricted Areas", ("Server", "Emergency exit")),
+        ]
+        monitoring_columns = st.columns(4)
+        overview_feed_manager = get_cctv_feed_manager(CCTV_MANAGER_CACHE_VERSION)
+        for monitoring_column, (group_name, purpose_markers) in zip(monitoring_columns, monitoring_groups):
+            with monitoring_column:
+                st.markdown(f"**{group_name}**")
+                matching_cameras = [
+                    camera for camera in selected_camera_details
+                    if any(marker in camera.get("office_purpose", "General monitoring") for marker in purpose_markers)
+                ]
+                if matching_cameras:
+                    for camera in matching_cameras:
+                        st.caption(f"● {camera['name']}\n{camera.get('location', 'Location not set')}")
+                        st.caption(f"Preset: {camera.get('monitoring_preset', 'Custom settings')}")
+                        overview_feed = overview_feed_manager.get(camera["name"])
+                        if overview_feed and overview_feed.connection_state:
+                            st.success("● Online" + (" · Recording" if overview_feed.recording_enabled else ""))
+                        elif overview_feed:
+                            st.warning("● Reconnecting")
+                        else:
+                            st.caption("● Not monitoring")
+                else:
+                    st.caption("No selected camera")
+        st.subheader("One-Click Monitoring Presets")
+        cctv_monitoring_preset = st.selectbox(
+            "Preset", ["Custom settings", "Entrance and Attendance", "Parking and Gate", "Office Work Zone", "Restricted Room"],
+            key="cctv_monitoring_preset_v1",
+        )
+        preset_settings = {
+            "Entrance and Attendance": {"classes": ["person"], "alerts": ["person"], "confidence": 0.60, "counter": True, "counter_classes": ["person"]},
+            "Parking and Gate": {"classes": LIVE_DETECTION_CLASSES, "alerts": ["person", "car", "motorcycle", "truck"], "confidence": 0.55, "counter": True, "counter_classes": LIVE_DETECTION_CLASSES},
+            "Office Work Zone": {"classes": ["person"], "alerts": [], "confidence": 0.50, "counter": False, "counter_classes": ["person"]},
+            "Restricted Room": {"classes": ["person"], "alerts": ["person"], "confidence": 0.55, "counter": False, "counter_classes": ["person"]},
+        }
+        saved_camera_preset = (
+            selected_camera_details[0].get("monitoring_preset", "Custom settings")
+            if len(selected_camera_details) == 1 else "Custom settings"
+        )
+        load_saved_preset = (
+            saved_camera_preset != "Custom settings"
+            and st.button(f"Load saved preset: {saved_camera_preset}")
+        )
+        if (cctv_monitoring_preset != "Custom settings" and st.button("Apply selected preset")) or load_saved_preset:
+            applied_preset_name = saved_camera_preset if load_saved_preset else cctv_monitoring_preset
+            preset = preset_settings[applied_preset_name]
+            st.session_state["cctv_monitoring_preset_v1"] = applied_preset_name
+            st.session_state["cctv_classes"] = preset["classes"]
+            st.session_state["cctv_alert_classes"] = preset["alerts"]
+            st.session_state["cctv_alert_confidence"] = preset["confidence"]
+            st.session_state["cctv_line_counter_enabled_v1"] = preset["counter"]
+            st.session_state["cctv_line_classes_v1"] = preset["counter_classes"]
+            if applied_preset_name == "Office Work Zone":
+                st.session_state["cctv_smart_zone_monitoring_v1"] = True
+            st.rerun()
+        is_custom_profile = cctv_monitoring_preset == "Custom settings"
+        profile_allows_faces = is_custom_profile or cctv_monitoring_preset in {"Entrance and Attendance", "Restricted Room"}
+        profile_allows_attendance = is_custom_profile or cctv_monitoring_preset == "Entrance and Attendance"
+        profile_allows_phone_monitor = is_custom_profile or cctv_monitoring_preset == "Office Work Zone"
+        profile_allows_counter = is_custom_profile or cctv_monitoring_preset in {"Entrance and Attendance", "Parking and Gate"}
+        profile_allows_smart_zones = is_custom_profile or cctv_monitoring_preset == "Office Work Zone"
+        if not is_custom_profile:
+            active_profile_features = {
+                "Entrance and Attendance": "Face recognition · Attendance · Unknown-face alert · Person counter",
+                "Parking and Gate": "People and vehicle detection · Entry / exit counter",
+                "Office Work Zone": "Smart-zone Occupied / Empty / Away · Optional phone monitor",
+                "Restricted Room": "Person-entry alert · Recording · Optional face verification",
+            }[cctv_monitoring_preset]
+            st.success(f"Active profile: {active_profile_features}")
+        cctv_display_mode = st.selectbox(
+            "Camera display mode",
+            [
+                "AI annotated monitoring",
+                "Smooth raw video (HTTP/MJPEG) + AI monitoring",
+            ],
+            key="cctv_display_mode_v1",
+            help="Smooth raw video keeps the phone/IP camera playing at its native frame rate. AI results remain in the monitoring view below.",
+        )
+        cctv_monitor_layout = st.selectbox(
+            "Camera monitor layout",
+            ["Auto grid", "1 camera per row", "2-column grid", "3-column grid", "4-column grid"],
+            key="cctv_monitor_layout_v1",
+            help="Choose a larger single-camera view, or a compact grid for multiple cameras.",
+        )
+        cctv_monitor_columns = {
+            "Auto grid": min(3, max(1, len(selected_camera_names))),
+            "1 camera per row": 1,
+            "2-column grid": 2,
+            "3-column grid": 3,
+            "4-column grid": 4,
+        }[cctv_monitor_layout]
+        cctv_featured_camera = st.selectbox(
+            "Featured camera (large live preview)",
+            ["No featured camera", *selected_camera_names],
+            key="cctv_featured_camera_v1",
+        )
+        cctv_auto_zoom_enabled = st.checkbox(
+            "Show auto digital zoom preview",
+            key="cctv_auto_zoom_enabled_v1",
+            help="Shows a padded live crop of the largest matching detection. It does not move the physical camera.",
+        )
+        zoom_one, zoom_two = st.columns(2)
+        cctv_auto_zoom_target = zoom_one.selectbox(
+            "Auto zoom target", ["Largest detected object", "Person", "Vehicle"],
+            disabled=not cctv_auto_zoom_enabled,
+        )
+        cctv_auto_zoom_factor = zoom_two.slider(
+            "Zoom crop size", 1.2, 3.0, 1.8, 0.1,
+            disabled=not cctv_auto_zoom_enabled,
+            help="A lower value creates a tighter zoom; a higher value keeps more surrounding context.",
+        )
+        cctv_rotation_label = st.selectbox(
+            "Camera rotation correction for selected cameras",
+            ["No rotation", "90° clockwise", "180°", "90° counter-clockwise"],
+            key="cctv_rotation_v1",
+            help="Use this when a phone camera or downloaded alert video is sideways.",
+        )
+        cctv_frame_rotation = {
+            "No rotation": 0,
+            "90° clockwise": 90,
+            "180°": 180,
+            "90° counter-clockwise": 270,
+        }[cctv_rotation_label]
+        st.caption(
+            "Best face-recognition setup: mount the camera upright and fixed, point it along an entry path, "
+            "keep faces in the middle of the frame, and avoid strong side-light or backlight."
         )
         cctv_confidence = st.slider(
             "CCTV detection confidence",
@@ -2102,16 +3612,109 @@ elif option == "Live Multi-CCTV Detection":
             key="cctv_alert_confidence",
             disabled=not cctv_alert_classes,
         )
+        st.subheader("Possible Phone Use Monitor")
+        cctv_phone_usage_enabled = st.checkbox(
+            "Detect possible phone use",
+            help="Runs YOLO cell-phone detection and confirms that a phone remains associated with a tracked person. It cannot prove how the phone is being used.",
+            disabled=not profile_allows_phone_monitor,
+        )
+        phone_usage_one, phone_usage_two = st.columns(2)
+        cctv_phone_usage_seconds = phone_usage_one.slider(
+            "Phone-use confirmation seconds", 1, 15, 3,
+            disabled=not cctv_phone_usage_enabled or not profile_allows_phone_monitor,
+            help="Waits before marking possible phone use to reduce one-frame false alerts.",
+        )
+        cctv_phone_usage_alert = phone_usage_two.checkbox(
+            "Alert on possible phone use",
+            disabled=not cctv_phone_usage_enabled or not profile_allows_phone_monitor,
+        )
+        if cctv_phone_usage_enabled:
+            st.caption("Adds `cell phone` to the YOLO classes automatically. Use a close, well-lit camera view; tiny phones at a wide office angle will be unreliable.")
+        st.subheader("Entry / Exit Counter")
+        cctv_line_counter_enabled = st.checkbox(
+            "Count tracked objects crossing a line",
+            help="Counts each tracked person or vehicle when its center crosses the line. Counts reset when monitoring stops.",
+            key="cctv_line_counter_enabled_v1",
+            disabled=not profile_allows_counter,
+        )
+        line_counter_one, line_counter_two, line_counter_three = st.columns(3)
+        cctv_line_orientation = line_counter_one.selectbox(
+            "Counter line direction",
+            ["Horizontal line (top to bottom)", "Vertical line (left to right)"],
+            disabled=not cctv_line_counter_enabled or not profile_allows_counter,
+        )
+        cctv_line_position = line_counter_two.slider(
+            "Line position (%)", 5, 95, 50,
+            disabled=not cctv_line_counter_enabled or not profile_allows_counter,
+        )
+        cctv_line_classes = line_counter_three.multiselect(
+            "Count objects", LIVE_DETECTION_CLASSES, default=["person"],
+            disabled=not cctv_line_counter_enabled or not profile_allows_counter,
+            key="cctv_line_classes_v1",
+        )
+        selected_cameras_with_smart_zones = [
+            camera for camera in saved_cameras
+            if camera["name"] in selected_camera_names
+            and camera.get("smart_zones_enabled", False)
+            and normalize_smart_zones(camera.get("smart_zones", []))
+        ]
+        st.subheader("Smart Zone Monitoring")
+        cctv_smart_zone_monitoring = st.checkbox(
+            "Show smart-zone occupancy states",
+            value=bool(selected_cameras_with_smart_zones),
+            disabled=not selected_cameras_with_smart_zones or not profile_allows_smart_zones,
+            help="Uses saved named areas and ByteTrack person IDs to show Occupied, Empty, or Away.",
+            key="cctv_smart_zone_monitoring_v1",
+        )
+        smart_zone_one, smart_zone_two = st.columns(2)
+        cctv_zone_inactive_after = smart_zone_one.slider(
+            "Mark zone Away after seconds", 15, 600, 60, step=15,
+            disabled=not cctv_smart_zone_monitoring or not profile_allows_smart_zones,
+            help="A zone must first be occupied. It becomes Away only after no tracked person is inside for this long.",
+        )
+        cctv_zone_away_alert = smart_zone_two.checkbox(
+            "Alert when a zone becomes Away",
+            disabled=not cctv_smart_zone_monitoring or not profile_allows_smart_zones,
+            help="Creates one alert when an occupied zone passes its Away timer; it resets when a person returns.",
+        )
+        if not selected_cameras_with_smart_zones:
+            st.caption("Configure named areas first in Multi-CCTV Camera Manager → Smart Zone Monitoring Setup.")
+        elif cctv_smart_zone_monitoring:
+            st.caption("Zone states are based on visible tracked people, not employee attendance or productivity.")
+        available_cctv_known_faces = load_known_faces()
         cctv_face_recognition = st.checkbox(
             "Recognize registered faces in the CCTV frame",
             key="cctv_face_recognition",
-            disabled=not load_known_faces(),
+            disabled=not available_cctv_known_faces or not profile_allows_faces,
         )
+        cctv_camera_attendance = st.checkbox(
+            "Record camera attendance from confirmed face matches",
+            key="cctv_camera_attendance",
+            disabled=not cctv_face_recognition or not profile_allows_attendance,
+            help="Stores a daily check-in and latest seen time for consenting, registered people only.",
+        )
+        cctv_attendance_camera = st.selectbox(
+            "Attendance entry camera",
+            selected_camera_names or ["No camera selected"],
+            disabled=not cctv_camera_attendance or not profile_allows_attendance,
+            help="Use a fixed entry camera with a clear frontal face view for dependable check-in records.",
+        )
+        if cctv_camera_attendance:
+            st.caption("Attendance is recorded only after a confirmed registered-face match. Open Camera Attendance to review or download the daily register.")
+        if available_cctv_known_faces:
+            enrolled_names = sorted({face.get("name", "Unnamed") for face in available_cctv_known_faces})
+            st.caption(
+                "Known-face profiles ready: "
+                + ", ".join(enrolled_names)
+                + ". Enable recognition, then start camera monitoring."
+            )
+        else:
+            st.warning("No registered face profile is available. Enroll a consenting person on the Known Face Registration page.")
         cctv_face_preview = st.checkbox(
             "Show face detection boxes and activity log",
-            value=True,
-            key="cctv_face_preview",
-            help="Shows blue face boxes even before a known-face match is confirmed.",
+            value=False,
+            key="cctv_face_preview_v2",
+            help="Shows orange face boxes before a known-face match is confirmed. Leave it off for the cleaner Live Webcam style.",
         )
         cctv_night_mode = st.checkbox(
             "Night mode: enhance low-light detection",
@@ -2122,19 +3725,63 @@ elif option == "Live Multi-CCTV Detection":
             "Known-face confirmation matches",
             min_value=1,
             max_value=3,
-            value=2,
+            value=1,
+            key="cctv_face_confirmation_v2",
             disabled=not cctv_face_recognition,
             help="Use 1 while testing. Use 2 or 3 in normal use to reduce false face matches.",
         )
         cctv_face_similarity = st.slider(
             "Known-face match sensitivity",
-            min_value=0.55,
-            max_value=0.85,
-            value=0.72,
+            min_value=0.40,
+            max_value=0.70,
+            value=0.48,
             step=0.01,
+            key="cctv_face_similarity_v2",
             disabled=not cctv_face_recognition,
-            help="Lower values recognize more easily but can increase wrong matches. Start at 0.65 for testing.",
+            help="Same setting as Live Webcam. Start at 0.48; raise it if a wrong person is matched.",
         )
+        st.subheader("Face Recognition Zone")
+        cctv_face_zone_enabled = st.checkbox(
+            "Use a face recognition zone",
+            value=True,
+            key="cctv_face_zone_enabled_v1",
+            help="Matches faces only inside the marked camera area, like an entry-lane camera.",
+        )
+        cctv_face_zone_x = st.slider(
+            "Face zone: horizontal range",
+            min_value=0,
+            max_value=100,
+            value=(5, 95),
+            key="cctv_face_zone_x_v1",
+            disabled=not cctv_face_zone_enabled,
+        )
+        cctv_face_zone_y = st.slider(
+            "Face zone: vertical range",
+            min_value=0,
+            max_value=100,
+            value=(10, 88),
+            key="cctv_face_zone_y_v1",
+            disabled=not cctv_face_zone_enabled,
+        )
+        cctv_face_quality_gate = st.checkbox(
+            "Match only clear, well-lit faces",
+            value=True,
+            key="cctv_face_quality_gate_v1",
+            help="Avoids matching a face that is too small, dark, bright, or blurry.",
+        )
+        # A selected profile controls which monitoring subsystems actually run,
+        # even if a previous Custom session left a widget value enabled.
+        if not profile_allows_phone_monitor:
+            cctv_phone_usage_enabled = False
+        if not profile_allows_counter:
+            cctv_line_counter_enabled = False
+        if not profile_allows_smart_zones:
+            cctv_smart_zone_monitoring = False
+        if not profile_allows_faces:
+            cctv_face_recognition = False
+            cctv_face_preview = False
+        if not profile_allows_attendance:
+            cctv_camera_attendance = False
         cctv_sound_alert = st.checkbox(
             "Play sound for CCTV alerts",
             value=True,
@@ -2169,10 +3816,49 @@ elif option == "Live Multi-CCTV Detection":
             disabled=not cctv_record_continuously,
             help="Motion only records when visible movement is detected and keeps 10 seconds after motion ends.",
         )
+        cctv_annotate_recordings = st.checkbox(
+            "Burn tracking and face-recognition overlays into continuous recordings",
+            value=True,
+            key="cctv_annotate_recordings_v1",
+            disabled=not cctv_record_continuously,
+            help="Saves the same track IDs, face labels, camera information, and alerts visible in live monitoring.",
+        )
+        cctv_alert_clip_fps = st.slider(
+            "Annotated alert-video frame rate",
+            min_value=5,
+            max_value=15,
+            value=10,
+            step=1,
+            key="cctv_alert_clip_fps_v1",
+            help="Downloaded alert clips include tracking and face-recognition overlays. 10 FPS is recommended.",
+        )
         cctv_status_email = st.checkbox(
             "Email when a CCTV camera goes offline or returns online",
             disabled=not email_alert_is_configured(),
             help="The first connection does not send an email. Alerts are sent only after a camera changes state.",
+        )
+        st.subheader("Camera Safety and Alert Control")
+        safety_one, safety_two, safety_three = st.columns(3)
+        cctv_tamper_detection = safety_one.checkbox(
+            "Detect covered or frozen camera",
+            value=True,
+            key="cctv_tamper_detection_v1",
+            help="Flags a very dark/covered lens or an exactly frozen video stream. A quiet room is not treated as tampering.",
+        )
+        cctv_tamper_freeze_seconds = safety_two.slider(
+            "Frozen-stream time (seconds)", 15, 120, 30, 5,
+            disabled=not cctv_tamper_detection,
+            key="cctv_tamper_freeze_seconds_v1",
+        )
+        cctv_alert_cooldown_seconds = safety_three.slider(
+            "Repeat alert cooldown (seconds)", 15, 300, 60, 15,
+            help="The alert remains on screen, but duplicate clips, snapshots, sounds, and emails wait for this period.",
+            key="cctv_alert_cooldown_seconds_v1",
+        )
+        cctv_appearance_continuity = st.checkbox(
+            "Show possible cross-camera appearance continuity",
+            key="cctv_appearance_continuity_v1",
+            help="Optional review clue based on visible clothing/body colours, not facial recognition or identity. Use only with appropriate notice and authorization.",
         )
         st.caption(
             f"Recording folder: `{DEFAULT_RECORDING_DIRECTORY}` • 30-minute files • automatic 30-day deletion • max 1280px wide"
@@ -2181,7 +3867,7 @@ elif option == "Live Multi-CCTV Detection":
         cctv_performance_mode = control_one.selectbox(
             "Performance mode",
             ["Fast (recommended)", "Balanced", "Accurate"],
-            help="Fast uses the selected model with the 5-second update interval. Choose a Nano model in the sidebar for best speed.",
+            help="Fast uses the selected model with the live preview update interval. Choose a Nano model in the sidebar for best speed.",
             key="cctv_performance_mode",
         )
         cctv_dwell_seconds = control_two.slider(
@@ -2195,6 +3881,48 @@ elif option == "Live Multi-CCTV Detection":
             key="cctv_unknown_face_alert",
             disabled=not cctv_face_recognition,
         )
+        with st.expander("Smart Incident Rules", expanded=False):
+            st.caption("Rules add a severity and optional email/clip action when a matching alert occurs. They use local settings only.")
+            incident_rules = load_incident_rules()
+            if incident_rules:
+                rule_rows = pd.DataFrame([{
+                    "Rule": rule.get("name", "Unnamed"), "Camera": rule.get("camera", "All cameras"),
+                    "Trigger": rule.get("trigger", "Any configured alert"), "Hours": f"{rule.get('start', '00:00')}–{rule.get('end', '23:59')}",
+                    "Severity": rule.get("severity", "Medium"), "Email": rule.get("email", False),
+                    "Clip": rule.get("clip", True), "Enabled": rule.get("enabled", True),
+                } for rule in incident_rules])
+                st.dataframe(rule_rows, use_container_width=True, hide_index=True)
+            with st.form("create_incident_rule_v1", clear_on_submit=True):
+                rule_name = st.text_input("Rule name", placeholder="After-hours server room")
+                rule_one, rule_two, rule_three = st.columns(3)
+                rule_camera = rule_one.selectbox("Camera", ["All cameras", *[camera["name"] for camera in saved_cameras]])
+                rule_trigger = rule_two.selectbox(
+                    "When alert contains",
+                    ["Any configured alert", "unknown face", "possible phone use", "camera tamper", *LIVE_DETECTION_CLASSES],
+                )
+                rule_severity = rule_three.selectbox("Set severity", ["Low", "Medium", "High"], index=1)
+                rule_start = rule_one.time_input("Active from", value=datetime.strptime("00:00", "%H:%M").time())
+                rule_end = rule_two.time_input("Active until", value=datetime.strptime("23:59", "%H:%M").time())
+                rule_email = rule_three.checkbox("Send email", disabled=not email_alert_is_configured())
+                rule_clip = rule_one.checkbox("Create evidence clip", value=True)
+                rule_enabled = rule_two.checkbox("Enable rule", value=True)
+                create_rule = st.form_submit_button("Save incident rule")
+            if create_rule:
+                if not rule_name.strip():
+                    st.warning("Enter a name for the incident rule.")
+                else:
+                    incident_rules.append({
+                        "name": rule_name.strip(), "camera": rule_camera, "trigger": rule_trigger,
+                        "severity": rule_severity, "start": rule_start.strftime("%H:%M"),
+                        "end": rule_end.strftime("%H:%M"), "email": rule_email, "clip": rule_clip, "enabled": rule_enabled,
+                    })
+                    save_incident_rules(incident_rules)
+                    st.success("Incident rule saved. It will apply when monitoring is started or refreshed.")
+            if incident_rules:
+                remove_rule_name = st.selectbox("Remove a rule", ["Keep all", *[rule.get("name", "Unnamed") for rule in incident_rules]])
+                if remove_rule_name != "Keep all" and st.button("Remove selected rule", key="remove_incident_rule_v1"):
+                    save_incident_rules([rule for rule in incident_rules if rule.get("name") != remove_rule_name])
+                    st.rerun()
         cctv_schedule_enabled = st.checkbox("Use an alert schedule", key="cctv_schedule_enabled")
         schedule_one, schedule_two = st.columns(2)
         cctv_schedule_start = schedule_one.time_input("Alerts start", value=datetime.strptime("00:00", "%H:%M").time(), disabled=not cctv_schedule_enabled)
@@ -2219,7 +3947,13 @@ elif option == "Live Multi-CCTV Detection":
                 "directory": str(DEFAULT_RECORDING_DIRECTORY),
                 "fps": cctv_recording_fps,
                 "mode": cctv_recording_mode,
+                "alert_clip_fps": cctv_alert_clip_fps,
+                "rotation": cctv_frame_rotation,
+                "annotate_recordings": cctv_annotate_recordings,
                 "status_email_enabled": cctv_status_email,
+                "tamper_detection_enabled": cctv_tamper_detection,
+                "tamper_freeze_seconds": cctv_tamper_freeze_seconds,
+                "alert_cooldown_seconds": cctv_alert_cooldown_seconds,
             }
             feed_manager.stop_except(selected_camera_names)
             for camera_name in selected_camera_names:
@@ -2228,7 +3962,8 @@ elif option == "Live Multi-CCTV Detection":
             st.session_state["cctv_monitoring_active"] = True
 
         if st.session_state.get("cctv_monitoring_active"):
-            cctv_class_ids = class_ids_for_names(model.names, cctv_classes)
+            cctv_runtime_classes = [*cctv_classes, *cctv_line_classes, *( ["cell phone"] if cctv_phone_usage_enabled else [])]
+            cctv_class_ids = class_ids_for_names(model.names, cctv_runtime_classes)
             cctv_image_size = {"Fast (recommended)": 480, "Balanced": 640, "Accurate": 960}[cctv_performance_mode]
             selected_cameras = [
                 camera for camera in saved_cameras if camera["name"] in selected_camera_names
@@ -2236,10 +3971,72 @@ elif option == "Live Multi-CCTV Detection":
             cctv_event_log = get_live_event_log()
             cctv_snapshot_gallery = get_alert_snapshot_gallery()
             known_faces_for_cctv = load_known_faces()
+            active_incident_rules = load_incident_rules()
 
-            @st.fragment(run_every=5)
+            st.subheader("Manual Incident")
+            st.caption("Create an evidence clip for an event noticed by an operator. The clip includes the previous 15 seconds and the next 30 seconds.")
+            incident_camera_column, incident_severity_column, incident_action_column = st.columns([2, 1, 1])
+            manual_incident_camera = incident_camera_column.selectbox(
+                "Camera",
+                [camera["name"] for camera in selected_cameras],
+                key="cctv_manual_incident_camera_v1",
+            )
+            manual_incident_severity = incident_severity_column.selectbox(
+                "Severity",
+                ["Low", "Medium", "High"],
+                index=1,
+                key="cctv_manual_incident_severity_v1",
+            )
+            if incident_action_column.button("Create incident clip", key="cctv_manual_incident_button_v1"):
+                manual_camera = next(camera for camera in selected_cameras if camera["name"] == manual_incident_camera)
+                manual_feed = feed_manager.get(manual_incident_camera)
+                if manual_feed is None:
+                    st.warning("This camera is not ready yet. Wait for its live preview, then create the incident.")
+                elif manual_feed.start_alert_clip():
+                    incident_label = f"{manual_incident_severity.upper()} manual incident"
+                    manual_feed.publish_ai_overlay([], [], [incident_label], manual_camera["location"])
+                    cctv_event_log.add({
+                        "Time": datetime.now().strftime("%H:%M:%S"),
+                        "Camera": manual_incident_camera,
+                        "Object": incident_label,
+                        "Track ID": f"Operator: {dashboard_user['username']}",
+                        "Confidence": "Manual",
+                        "Location": manual_camera["location"],
+                    })
+                    save_alert_history(manual_incident_camera, [incident_label], manual_camera["location"])
+                    log_system_event("manual incident", f"{incident_label} created by {dashboard_user['username']} on {manual_incident_camera}")
+                    st.success("Incident recording started. It will include the previous 15 seconds and next 30 seconds.")
+                else:
+                    st.info("An alert clip is already being saved for this camera. Try again after it finishes.")
+
+            if cctv_display_mode == "Smooth raw video (HTTP/MJPEG) + AI monitoring":
+                st.subheader("Smooth Live Camera Preview")
+                st.caption(
+                    "Raw camera video plays at the camera's native rate (up to 25 FPS). "
+                    "The AI-annotated monitoring grid below updates independently."
+                )
+                smooth_columns = st.columns(min(cctv_monitor_columns, max(1, len(selected_cameras))))
+                for index, camera in enumerate(selected_cameras):
+                    with smooth_columns[index % len(smooth_columns)]:
+                        st.caption(camera["name"])
+                        show_smooth_http_camera_preview(camera["rtsp_url"], height=260)
+
+            @st.fragment(run_every=0.25)
             def show_cctv_grid():
-                columns = st.columns(min(2, max(1, len(selected_cameras))))
+                if cctv_featured_camera != "No featured camera":
+                    featured_camera = next(
+                        (camera for camera in selected_cameras if camera["name"] == cctv_featured_camera), None
+                    )
+                    featured_feed = feed_manager.get(cctv_featured_camera)
+                    featured_frame, featured_error = featured_feed.snapshot() if featured_feed else (None, "Not started")
+                    st.subheader(f"Featured Camera · {cctv_featured_camera}")
+                    if featured_frame is not None:
+                        st.image(featured_frame, channels="BGR", use_container_width=True)
+                        if featured_camera:
+                            st.caption(f"{featured_camera.get('office_purpose', 'General monitoring')} · {featured_camera.get('location', '')}")
+                    else:
+                        st.warning(featured_error or "Waiting for featured camera stream.")
+                columns = st.columns(min(cctv_monitor_columns, max(1, len(selected_cameras))))
                 for index, camera in enumerate(selected_cameras):
                     with columns[index % len(columns)]:
                         st.subheader(camera["name"])
@@ -2252,16 +4049,16 @@ elif option == "Live Multi-CCTV Detection":
                         if frame is None:
                             st.info(feed_error or "Connecting to camera...")
                             continue
-                        if feed.tracking_model is None or feed.tracking_model_label != model_label:
-                            feed.tracking_model = YOLO(model_paths[model_label])
-                            feed.tracking_model_label = model_label
+                        if feed.tracking_model is None or feed.tracking_model_label != selected_model_path:
+                            feed.tracking_model = YOLO(selected_model_path)
+                            feed.tracking_model_label = selected_model_path
                         detection_frame = enhance_low_light_image(frame) if cctv_night_mode else frame
                         results = feed.tracking_model.track(
                             detection_frame,
                             persist=True,
                             conf=cctv_confidence,
                             classes=cctv_class_ids,
-                            imgsz=cctv_image_size,
+                            imgsz=320 if selected_model_path.endswith("yolo11n_320.onnx") else cctv_image_size,
                             verbose=False,
                         )
                         annotated_frame = results[0].plot()
@@ -2274,17 +4071,70 @@ elif option == "Live Multi-CCTV Detection":
                         if zone_enabled:
                             cv2.rectangle(annotated_frame, (zone_left, zone_top), (zone_right, zone_bottom), (255, 0, 255), 2)
                             cv2.putText(annotated_frame, "ALERT ZONE", (zone_left + 5, max(20, zone_top + 20)), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 0, 255), 2)
+                        face_zone_left = int(frame_width * cctv_face_zone_x[0] / 100)
+                        face_zone_right = int(frame_width * cctv_face_zone_x[1] / 100)
+                        face_zone_top = int(frame_height * cctv_face_zone_y[0] / 100)
+                        face_zone_bottom = int(frame_height * cctv_face_zone_y[1] / 100)
+                        if cctv_face_zone_enabled:
+                            cv2.rectangle(
+                                annotated_frame,
+                                (face_zone_left, face_zone_top),
+                                (face_zone_right, face_zone_bottom),
+                                (0, 215, 255),
+                                2,
+                            )
+                            cv2.putText(
+                                annotated_frame,
+                                "FACE ZONE",
+                                (face_zone_left + 5, max(20, face_zone_top + 20)),
+                                cv2.FONT_HERSHEY_SIMPLEX,
+                                0.55,
+                                (0, 215, 255),
+                                2,
+                            )
                         alerts = []
                         recognized_names = []
                         unknown_face_detected = False
                         person_alert = False
                         person_detected = False
+                        person_tracks = []
+                        counter_tracks = []
+                        phone_boxes = []
+                        zoom_candidates = []
+                        clip_object_overlays = []
+                        clip_face_overlays = []
                         current_time = time.perf_counter()
                         for box in results[0].boxes:
                             class_name = model.names[int(box.cls[0])]
                             confidence = float(box.conf[0])
                             box_x1, box_y1, box_x2, box_y2 = box.xyxy[0].tolist()
                             box_center_x, box_center_y = (box_x1 + box_x2) / 2, (box_y1 + box_y2) / 2
+                            track_label = (
+                                f"{class_name} #{int(box.id[0])} {confidence:.0%}"
+                                if box.id is not None else f"{class_name} {confidence:.0%}"
+                            )
+                            clip_object_overlays.append({
+                                "box": (int(box_x1), int(box_y1), int(box_x2), int(box_y2)),
+                                "label": track_label,
+                            })
+                            is_vehicle = class_name in VEHICLE_CLASSES
+                            zoom_target_matches = (
+                                cctv_auto_zoom_target == "Largest detected object"
+                                or (cctv_auto_zoom_target == "Person" and class_name == "person")
+                                or (cctv_auto_zoom_target == "Vehicle" and is_vehicle)
+                            )
+                            if cctv_auto_zoom_enabled and zoom_target_matches:
+                                zoom_candidates.append({
+                                    "box": (box_x1, box_y1, box_x2, box_y2),
+                                    "label": track_label,
+                                    "area": (box_x2 - box_x1) * (box_y2 - box_y1),
+                                })
+                            if class_name in cctv_line_classes:
+                                counter_tracks.append({
+                                    "class_name": class_name,
+                                    "track_id": int(box.id[0]) if box.id is not None else None,
+                                    "center": (box_center_x, box_center_y),
+                                })
                             in_alert_zone = not zone_enabled or (zone_left <= box_center_x <= zone_right and zone_top <= box_center_y <= zone_bottom)
                             if class_name in cctv_alert_classes and confidence >= cctv_alert_confidence and in_alert_zone:
                                 track_id = int(box.id[0]) if box.id is not None else None
@@ -2296,6 +4146,46 @@ elif option == "Live Multi-CCTV Detection":
                                 person_alert = True
                             if class_name == "person":
                                 person_detected = True
+                                person_track_id = int(box.id[0]) if box.id is not None else None
+                                person_tracks.append({
+                                    "track_id": person_track_id,
+                                    "center": (box_center_x, box_center_y),
+                                    "confidence": confidence,
+                                    "box": (box_x1, box_y1, box_x2, box_y2),
+                                })
+                                if (
+                                    cctv_appearance_continuity and person_track_id is not None
+                                    and current_time - feed.appearance_last_checked.get(person_track_id, 0.0) >= 5
+                                ):
+                                    descriptor = person_appearance_descriptor(frame, (box_x1, box_y1, box_x2, box_y2))
+                                    feed.appearance_last_checked[person_track_id] = current_time
+                                    if descriptor is not None:
+                                        prior_observation, appearance_score = get_appearance_continuity_log().compare_and_add(
+                                            camera["name"], person_track_id, descriptor
+                                        )
+                                        if prior_observation is not None:
+                                            clue = (
+                                                f"Possible appearance continuity: {prior_observation['camera']} "
+                                                f"track #{prior_observation['track_id']} ({appearance_score:.0%})"
+                                            )
+                                            feed.appearance_matches.append({
+                                                "Time": datetime.now().strftime("%H:%M:%S"),
+                                                "Camera": camera["name"], "Track": person_track_id,
+                                                "Possible prior view": f"{prior_observation['camera']} #{prior_observation['track_id']}",
+                                                "Appearance similarity": f"{appearance_score:.0%}",
+                                            })
+                                            del feed.appearance_matches[:-20]
+                                            cctv_event_log.add({
+                                                "Time": datetime.now().strftime("%H:%M:%S"), "Camera": camera["name"],
+                                                "Object": "Appearance continuity clue", "Track ID": str(person_track_id),
+                                                "Confidence": f"{appearance_score:.0%}", "Location": camera["location"],
+                                            })
+                                            cv2.putText(
+                                                annotated_frame, "Appearance clue - review", (int(box_x1), max(78, int(box_y1) - 28)),
+                                                cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 200, 0), 2,
+                                            )
+                            elif class_name == "cell phone":
+                                phone_boxes.append((box_x1, box_y1, box_x2, box_y2, confidence))
                             if box.id is not None:
                                 track_id = int(box.id[0])
                                 event_key = (camera["name"], track_id)
@@ -2310,28 +4200,110 @@ elif option == "Live Multi-CCTV Detection":
                                     })
                                     feed.seen_track_ids.add(event_key)
 
+                        if cctv_line_counter_enabled and cctv_line_classes:
+                            crossing_events = update_entry_exit_counter(
+                                annotated_frame, counter_tracks, feed, current_time,
+                                cctv_line_orientation, cctv_line_position,
+                            )
+                            st.caption(f"Entry {feed.entry_count} · Exit {feed.exit_count}")
+                            for crossing_event in crossing_events:
+                                cctv_event_log.add({
+                                    "Time": datetime.now().strftime("%H:%M:%S"),
+                                    "Camera": camera["name"], "Object": crossing_event,
+                                    "Track ID": "Line counter", "Confidence": "—",
+                                    "Location": camera["location"],
+                                })
+
+                        if cctv_phone_usage_enabled:
+                            possible_phone_uses = detect_possible_phone_use(
+                                annotated_frame,
+                                person_tracks,
+                                phone_boxes,
+                                feed,
+                                current_time,
+                                cctv_phone_usage_seconds,
+                            )
+                            if possible_phone_uses:
+                                st.caption(f"Possible phone use: {len(possible_phone_uses)} tracked person(s)")
+                                if cctv_phone_usage_alert:
+                                    alerts.append("possible phone use")
+
+                        if cctv_smart_zone_monitoring and camera.get("smart_zones_enabled", False):
+                            smart_zone_states, smart_zone_alerts = draw_smart_zone_overlay(
+                                annotated_frame,
+                                normalize_smart_zones(camera.get("smart_zones", [])),
+                                person_tracks,
+                                feed,
+                                current_time,
+                                cctv_zone_inactive_after,
+                            )
+                            if smart_zone_states:
+                                st.caption(" • ".join(smart_zone_states))
+                            if cctv_zone_away_alert:
+                                alerts.extend(smart_zone_alerts)
+
                         if (cctv_face_preview or cctv_face_recognition) and (cctv_face_recognition or cctv_face_preview):
-                            if feed.face_detector is None:
-                                feed.face_detector = load_face_detector()
                             if cctv_face_recognition and feed.face_worker is None:
                                 feed.face_worker = KnownFaceRecognitionWorker()
                             enhanced_cctv_frame = enhance_low_light_image(detection_frame)
-                            gray_frame = cv2.cvtColor(enhanced_cctv_frame, cv2.COLOR_BGR2GRAY)
-                            face_regions = feed.face_detector.detectMultiScale(
-                                gray_frame, scaleFactor=1.05, minNeighbors=3, minSize=(30, 30)
+                            insightface_faces = detect_insightface_faces(enhanced_cctv_frame)
+                            face_regions = (
+                                insightface_faces
+                                if insightface_faces
+                                else [(*location, None) for location in detect_low_quality_faces(enhanced_cctv_frame)]
                             )
                             if len(face_regions) == 0:
                                 feed.add_face_activity("No face detected", "Move closer to the camera and improve lighting")
-                            for x, y, width, height in face_regions:
+                            face_regions = assign_cctv_face_track_ids(feed, face_regions, current_time)
+                            for x, y, width, height, detected_embedding, face_track_id in face_regions:
                                 face_region = enhanced_cctv_frame[y:y + height, x:x + width]
-                                cv2.rectangle(annotated_frame, (x, y), (x + width, y + height), (255, 160, 0), 2)
-                                cv2.putText(annotated_frame, "Face detected", (x, max(20, y - 8)), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 160, 0), 2)
-                                feed.add_face_activity("Face detected", f"Face region {width} x {height}")
-                                if cctv_face_recognition and not feed.face_worker.is_busy() and current_time - feed.last_face_request_time >= 5:
-                                    feed.face_worker.request(
-                                        face_region, known_faces_for_cctv, (x + width / 2, y + height / 2),
-                                        cctv_face_similarity,
+                                center = (x + width / 2, y + height / 2)
+                                in_face_zone = (
+                                    not cctv_face_zone_enabled
+                                    or (face_zone_left <= center[0] <= face_zone_right and face_zone_top <= center[1] <= face_zone_bottom)
+                                )
+                                quality_ready, quality_score, quality_detail = cctv_face_quality(
+                                    enhanced_cctv_frame, x, y, width, height
+                                )
+                                face_track = feed.face_tracks[face_track_id]
+                                face_track["best_quality"] = max(face_track.get("best_quality", 0), quality_score)
+                                saved_face_label = face_track.get("recognized_label")
+                                face_overlay = {
+                                    "box": (x, y, x + width, y + height),
+                                    "label": saved_face_label or f"Face #{face_track_id} | Q{quality_score}",
+                                    "color": (0, 255, 0) if saved_face_label else (0, 170, 255),
+                                }
+                                clip_face_overlays.append(face_overlay)
+                                if cctv_face_preview:
+                                    box_color = (0, 170, 255) if quality_ready and in_face_zone else (0, 100, 255)
+                                    cv2.rectangle(annotated_frame, (x, y), (x + width, y + height), box_color, 2)
+                                    cv2.putText(
+                                        annotated_frame,
+                                        f"Face #{face_track_id} | Q{quality_score}",
+                                        (x, max(20, y - 8)),
+                                        cv2.FONT_HERSHEY_SIMPLEX,
+                                        0.55,
+                                        box_color,
+                                        2,
                                     )
+                                if not in_face_zone:
+                                    feed.add_face_activity("Face outside zone", f"Face #{face_track_id}")
+                                    continue
+                                if cctv_face_quality_gate and not quality_ready:
+                                    feed.add_face_activity("Face quality rejected", f"Face #{face_track_id}: {quality_detail}")
+                                    continue
+                                feed.add_face_activity("Face ready", f"Face #{face_track_id} | quality {quality_score}")
+                                if cctv_face_recognition and not feed.face_worker.is_busy() and current_time - feed.last_face_request_time >= 0.25:
+                                    if detected_embedding is not None:
+                                        feed.face_worker.request_embedding(
+                                            detected_embedding, known_faces_for_cctv, center,
+                                            cctv_face_similarity,
+                                        )
+                                    else:
+                                        feed.face_worker.request(
+                                            face_region, known_faces_for_cctv, center,
+                                            cctv_face_similarity,
+                                        )
                                     feed.last_face_request_time = current_time
                                     feed.add_face_activity("Matching started", f"Sensitivity {cctv_face_similarity:.2f}")
                                 latest_match, result_version, worker_busy = feed.face_worker.get_latest_result() if cctv_face_recognition else (None, -1, False)
@@ -2342,10 +4314,64 @@ elif option == "Live Multi-CCTV Detection":
                                     name, similarity, match_x, match_y = latest_match
                                     if abs(match_x - (x + width / 2)) < max(width, 80) and abs(match_y - (y + height / 2)) < max(height, 80):
                                         feed.face_confirmation_counts[name] += 1
-                                        confirmed = feed.face_confirmation_counts[name] >= cctv_face_confirmation_required
+                                        confirmed = (
+                                            similarity >= 0.60
+                                            or feed.face_confirmation_counts[name] >= cctv_face_confirmation_required
+                                        )
                                         if confirmed:
                                             recognized_names.append(name)
+                                            face_track["recognized_label"] = f"{name} {similarity:.0%} | Face #{face_track_id}"
+                                            face_overlay["label"] = face_track["recognized_label"]
+                                            face_overlay["color"] = (0, 255, 0)
+                                            feed.publish_confirmed_face_thumbnail(
+                                                face_region, name, similarity, face_track_id
+                                            )
                                             feed.add_face_activity("Known face confirmed", f"{name} ({similarity:.0%})")
+                                            if (
+                                                cctv_camera_attendance
+                                                and camera["name"] == cctv_attendance_camera
+                                                and current_time - feed.attendance_last_recorded_at.get(name, 0.0) >= 30
+                                            ):
+                                                attendance_status = record_camera_attendance(
+                                                    name, camera["name"], camera["location"]
+                                                )
+                                                if attendance_status:
+                                                    feed.add_face_activity(
+                                                        f"Attendance: {attendance_status}", name
+                                                    )
+                                                    feed.attendance_last_recorded_at[name] = current_time
+                                            if (
+                                                quality_score >= face_track.get("last_capture_quality", -1)
+                                                and current_time - face_track.get("last_capture_time", 0.0) >= 3
+                                            ):
+                                                encoded_face, face_png = cv2.imencode(".png", face_region)
+                                                if encoded_face:
+                                                    feed.recent_face_events.append({
+                                                        "Time": datetime.now().strftime("%H:%M:%S"),
+                                                        "Camera": camera["name"],
+                                                        "Track": f"Face #{face_track_id}",
+                                                        "Match": name,
+                                                        "Similarity": f"{similarity:.0%}",
+                                                        "Quality": quality_score,
+                                                        "Image": face_png.tobytes(),
+                                                    })
+                                                    del feed.recent_face_events[:-12]
+                                                    cctv_snapshot_gallery.add({
+                                                        "Time": datetime.now().strftime("%H:%M:%S"),
+                                                        "Camera": camera["name"],
+                                                        "Objects": f"Known face: {name} ({similarity:.0%}) | Face #{face_track_id}",
+                                                        "Image": face_png.tobytes(),
+                                                    })
+                                                    cctv_event_log.add({
+                                                        "Time": datetime.now().strftime("%H:%M:%S"),
+                                                        "Camera": camera["name"],
+                                                        "Object": f"Known face: {name}",
+                                                        "Track ID": f"Face #{face_track_id}",
+                                                        "Confidence": f"{similarity:.0%}",
+                                                        "Location": camera["location"],
+                                                    })
+                                                    face_track["last_capture_time"] = current_time
+                                                    face_track["last_capture_quality"] = quality_score
                                         else:
                                             feed.add_face_activity("Confirming known face", f"{name} ({similarity:.0%})")
                                         cv2.rectangle(annotated_frame, (x, y), (x + width, y + height), (0, 255, 0), 2)
@@ -2355,10 +4381,19 @@ elif option == "Live Multi-CCTV Detection":
                                         )
                                 elif cctv_face_recognition and cctv_unknown_face_alert and new_face_result and not worker_busy and current_time - feed.last_unknown_face_time >= 30:
                                     unknown_face_detected = True
+                                    face_overlay["label"] = f"Unknown | Face #{face_track_id}"
+                                    face_overlay["color"] = (0, 165, 255)
                                     feed.add_face_activity("Unknown face", "No registered face matched")
                                     cv2.rectangle(annotated_frame, (x, y), (x + width, y + height), (0, 165, 255), 2)
                                     cv2.putText(annotated_frame, "Unknown face", (x, max(20, y - 8)), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 165, 255), 2)
 
+                        confirmed_thumbnail = feed.confirmed_face_thumbnail()
+                        if confirmed_thumbnail:
+                            draw_confirmed_face_thumbnail(
+                                annotated_frame,
+                                confirmed_thumbnail["image"],
+                                confirmed_thumbnail["label"],
+                            )
                         cv2.putText(
                             annotated_frame,
                             camera["location"],
@@ -2370,26 +4405,65 @@ elif option == "Live Multi-CCTV Detection":
                         )
                         if unknown_face_detected:
                             alerts.append("unknown face")
+                        if cctv_tamper_detection and feed.tamper_status not in {"Normal", "Disabled"}:
+                            alerts.append(f"camera tamper: {feed.tamper_status}")
+                        matched_rules = matching_incident_rules(active_incident_rules, camera["name"], alerts) if alerts else []
+                        alert_severity, severity_color = classify_cctv_alert_severity(alerts, camera) if alerts else (None, None)
+                        if matched_rules:
+                            severity_rank = {"Low": 1, "Medium": 2, "High": 3}
+                            strongest_rule = max(matched_rules, key=lambda rule: severity_rank.get(rule.get("severity", "Medium"), 2))
+                            if severity_rank.get(strongest_rule.get("severity", "Medium"), 2) >= severity_rank.get(alert_severity, 1):
+                                alert_severity = strongest_rule.get("severity", "Medium").upper()
+                                severity_color = {"LOW": (0, 255, 255), "MEDIUM": (0, 165, 255), "HIGH": (0, 0, 255)}[alert_severity]
+                        recording_alerts = (
+                            [f"{alert_severity}: {alert}" for alert in sorted(set(alerts))]
+                            if alert_severity else alerts
+                        )
+                        feed.publish_ai_overlay(
+                            clip_object_overlays,
+                            clip_face_overlays,
+                            recording_alerts,
+                            camera["location"],
+                        )
                         if alerts:
-                            feed.start_alert_clip()
+                            alert_key = " | ".join(sorted(set(alerts)))
+                            last_action_at = feed.alert_cooldowns.get(alert_key, 0.0)
+                            is_new_alert_cycle = current_time - last_action_at >= feed.alert_cooldown_seconds
+                            if is_new_alert_cycle:
+                                feed.alert_cooldowns[alert_key] = current_time
+                                if not matched_rules or any(rule.get("clip", True) for rule in matched_rules):
+                                    feed.start_alert_clip()
+                                for rule in matched_rules:
+                                    cctv_event_log.add({
+                                        "Time": datetime.now().strftime("%H:%M:%S"), "Camera": camera["name"],
+                                        "Object": f"Rule triggered: {rule.get('name', 'Unnamed')}", "Track ID": "Rule",
+                                        "Confidence": rule.get("severity", "Medium"), "Location": camera["location"],
+                                    })
+                                    log_system_event("incident rule", f"{rule.get('name', 'Unnamed')} triggered on {camera['name']}")
                             cv2.putText(
                                 annotated_frame,
-                                f"ALERT: {', '.join(sorted(set(alerts)))}",
+                                f"{alert_severity} ALERT: {', '.join(sorted(set(alerts)))}",
                                 (15, 60),
                                 cv2.FONT_HERSHEY_SIMPLEX,
                                 0.65,
-                                (0, 0, 255),
+                                severity_color,
                                 2,
                             )
+                            if matched_rules:
+                                cv2.putText(
+                                    annotated_frame,
+                                    f"Rule: {', '.join(rule.get('name', 'Unnamed') for rule in matched_rules)}",
+                                    (15, 84), cv2.FONT_HERSHEY_SIMPLEX, 0.48, severity_color, 2,
+                                )
                             alerts_allowed = is_alert_schedule_active(cctv_schedule_enabled, cctv_schedule_start, cctv_schedule_end)
-                            if cctv_sound_alert and alerts_allowed and current_time - feed.last_sound_time >= 3:
+                            if is_new_alert_cycle and cctv_sound_alert and alerts_allowed and current_time - feed.last_sound_time >= 3:
                                 try:
                                     import winsound
                                     winsound.Beep(1000, 250)
                                 except (RuntimeError, ImportError):
                                     pass
                                 feed.last_sound_time = current_time
-                            if current_time - feed.last_snapshot_time >= 5:
+                            if is_new_alert_cycle and current_time - feed.last_snapshot_time >= 5:
                                 encoded, snapshot = cv2.imencode(".png", annotated_frame)
                                 if encoded:
                                     cctv_snapshot_gallery.add({
@@ -2400,9 +4474,10 @@ elif option == "Live Multi-CCTV Detection":
                                     })
                                     save_alert_history(camera["name"], alerts, camera["location"], recognized_names)
                                     feed.last_snapshot_time = current_time
-                            if unknown_face_detected:
+                            if is_new_alert_cycle and unknown_face_detected:
                                 feed.last_unknown_face_time = current_time
-                            if cctv_email_alert and alerts_allowed and current_time - feed.last_email_time >= 60:
+                            rule_requests_email = any(rule.get("email", False) for rule in matched_rules)
+                            if is_new_alert_cycle and (cctv_email_alert or rule_requests_email) and alerts_allowed and current_time - feed.last_email_time >= 60:
                                 encoded, email_snapshot = cv2.imencode(".png", annotated_frame)
                                 if encoded:
                                     alert_names = sorted(
@@ -2413,6 +4488,13 @@ elif option == "Live Multi-CCTV Detection":
                                     )
                                     feed.last_email_time = current_time
                         st.image(annotated_frame, channels="BGR", use_container_width=True)
+                        if cctv_auto_zoom_enabled and zoom_candidates:
+                            zoom_target = max(zoom_candidates, key=lambda item: item["area"])
+                            zoom_preview = create_digital_zoom_preview(
+                                annotated_frame, zoom_target["box"], cctv_auto_zoom_factor
+                            )
+                            if zoom_preview is not None:
+                                st.image(zoom_preview, channels="BGR", caption=f"Auto Zoom · {zoom_target['label']}", use_container_width=True)
 
             show_cctv_grid()
 
@@ -2421,13 +4503,24 @@ elif option == "Live Multi-CCTV Detection":
             for index, camera in enumerate(selected_cameras):
                 feed = feed_manager.get(camera["name"])
                 camera_frame, camera_error = feed.snapshot() if feed else (None, "Not started")
-                health_columns[index % len(health_columns)].metric(
+                health_column = health_columns[index % len(health_columns)]
+                health_column.metric(
                     camera["name"],
                     "Connected" if camera_frame is not None else "Waiting / offline",
                     camera["location"] if camera_frame is not None else (camera_error or "Check stream address"),
                 )
+                if feed:
+                    health = feed.health_snapshot()
+                    health_column.caption(
+                        f"{health['fps']:.1f} stream FPS · {health['brightness']:.0f}/255 brightness · "
+                        f"{health['reconnects']} reconnects"
+                    )
+                    if health["tamper_status"] not in {"Normal", "Disabled"}:
+                        health_column.warning(f"Safety: {health['tamper_status']}")
+                    else:
+                        health_column.caption(f"Safety: {health['tamper_status']}")
                 if feed and feed.recording_enabled:
-                    health_columns[index % len(health_columns)].caption(
+                    health_column.caption(
                         feed.recording_error or "● Continuous recording active"
                     )
 
@@ -2450,10 +4543,27 @@ elif option == "Live Multi-CCTV Detection":
                         "Recording": feed.recording_status,
                         "Current file": Path(feed.recording_file).name if feed.recording_file else "—",
                         "Mode": feed.recording_mode if feed.recording_enabled else "Off",
+                        "Stream FPS": round(feed.health_snapshot()["fps"], 1),
+                        "Brightness": round(feed.health_snapshot()["brightness"], 0),
+                        "Reconnects": feed.health_snapshot()["reconnects"],
+                        "Camera safety": feed.health_snapshot()["tamper_status"],
                         "Issue": feed.recording_error or "—",
                     })
             if status_rows:
                 st.dataframe(pd.DataFrame(status_rows), use_container_width=True, hide_index=True)
+
+            if cctv_appearance_continuity:
+                st.subheader("Cross-Camera Appearance Review")
+                st.caption("These are clothing/body appearance similarity clues only. They are not identity matches and require operator review.")
+                appearance_rows = []
+                for camera in selected_cameras:
+                    feed = feed_manager.get(camera["name"])
+                    if feed:
+                        appearance_rows.extend(feed.appearance_matches)
+                if appearance_rows:
+                    st.dataframe(pd.DataFrame(appearance_rows).sort_values("Time", ascending=False), use_container_width=True, hide_index=True)
+                else:
+                    st.caption("Possible continuity clues will appear when a person is seen across different selected cameras.")
 
             if cctv_face_preview or cctv_face_recognition:
                 st.subheader("Face Recognition Activity Log")
@@ -2467,6 +4577,27 @@ elif option == "Live Multi-CCTV Detection":
                 else:
                     st.caption("Start monitoring to see face detection and matching activity.")
 
+            if cctv_face_recognition:
+                st.subheader("Recent Confirmed Faces")
+                recent_face_events = []
+                for camera in selected_cameras:
+                    feed = feed_manager.get(camera["name"])
+                    if feed:
+                        recent_face_events.extend(feed.recent_face_events)
+                recent_face_events.sort(key=lambda event: event["Time"], reverse=True)
+                if recent_face_events:
+                    face_gallery_columns = st.columns(min(4, len(recent_face_events)))
+                    for index, event in enumerate(recent_face_events[:12]):
+                        face_gallery_columns[index % len(face_gallery_columns)].image(
+                            event["Image"],
+                            caption=(
+                                f"{event['Match']} | {event['Camera']} | {event['Time']}\n"
+                                f"{event['Track']} • {event['Similarity']} • quality {event['Quality']}"
+                            ),
+                        )
+                else:
+                    st.caption("Confirmed registered faces will appear here with their best recent camera crop.")
+
             @st.fragment(run_every=5)
             def show_cctv_event_log():
                 st.subheader("CCTV Live Event Log")
@@ -2475,6 +4606,37 @@ elif option == "Live Multi-CCTV Detection":
                     event_table = pd.DataFrame(events)
                     event_table["Track ID"] = event_table["Track ID"].fillna("-").astype(str)
                     st.dataframe(event_table, use_container_width=True, hide_index=True)
+                    actionable_events = [
+                        event for event in events
+                        if event.get("Object") not in {"Email alert"} and event.get("Event ID") is not None
+                    ]
+                    if actionable_events:
+                        acknowledgement_one, acknowledgement_two, acknowledgement_three = st.columns([3, 2, 1])
+                        event_labels = {
+                            event["Event ID"]: (
+                                f"#{event['Event ID']} · {event.get('Camera', 'System')} · "
+                                f"{event.get('Object', 'Event')} · {event.get('Status', 'New')}"
+                            )
+                            for event in actionable_events
+                        }
+                        selected_event_id = acknowledgement_one.selectbox(
+                            "Acknowledge incident",
+                            list(event_labels),
+                            format_func=lambda event_id: event_labels[event_id],
+                            key="cctv_acknowledge_event_v1",
+                        )
+                        acknowledgement_status = acknowledgement_two.selectbox(
+                            "Set status",
+                            ["Seen", "Investigating", "Resolved"],
+                            key="cctv_acknowledge_status_v1",
+                        )
+                        if acknowledgement_three.button("Update", key="cctv_acknowledge_button_v1"):
+                            if cctv_event_log.acknowledge(selected_event_id, acknowledgement_status, dashboard_user["username"]):
+                                log_system_event(
+                                    "incident acknowledgement",
+                                    f"Event #{selected_event_id} set to {acknowledgement_status} by {dashboard_user['username']}",
+                                )
+                                st.success(f"Incident #{selected_event_id} marked {acknowledgement_status}.")
                     st.download_button(
                         "Download CCTV Event Log (CSV)",
                         data=event_table.to_csv(index=False).encode("utf-8"),
@@ -2777,10 +4939,11 @@ elif option == "Known Face Registration":
             failed_files = []
             with st.spinner("Creating local face match profiles..."):
                 for registered_photo in registration_photos:
+                    photo_name = getattr(registered_photo, "name", "Camera photo")
                     photo_bytes = np.frombuffer(registered_photo.getvalue(), dtype=np.uint8)
                     photo = cv2.imdecode(photo_bytes, cv2.IMREAD_COLOR)
                     if photo is None:
-                        failed_files.append(f"{registered_photo.name} (unreadable file)")
+                        failed_files.append(f"{photo_name} (unreadable file)")
                         continue
                     photo_for_registration = enhance_low_light_image(photo)
                     quality_issue = validate_registration_photo(
@@ -2788,7 +4951,7 @@ elif option == "Known Face Registration":
                         allow_low_quality=allow_low_quality_registration,
                     )
                     if quality_issue:
-                        failed_files.append(f"{registered_photo.name} ({quality_issue})")
+                        failed_files.append(f"{photo_name} ({quality_issue})")
                         continue
                     try:
                         advanced_embedding = insightface_embedding(photo_for_registration)
@@ -2804,8 +4967,13 @@ elif option == "Known Face Registration":
                         known_faces.append(profile)
                         advanced_profile_count += 1
                         registered_count += 1
-                    except Exception:
-                        failed_files.append(f"{registered_photo.name} (face profile could not be created)")
+                    except Exception as error:
+                        # Show an actionable local error instead of silently
+                        # hiding DirectML, model-download, or image problems.
+                        error_detail = str(error).replace("\n", " ")[:160]
+                        failed_files.append(
+                            f"{photo_name} ({type(error).__name__}: {error_detail or 'face profile could not be created'})"
+                        )
             if registered_count:
                 save_known_faces(known_faces)
                 st.success(
@@ -3171,13 +5339,23 @@ elif option == "Live Webcam Detection":
     blur_faces = st.checkbox("Blur faces in the displayed live video", key="blur_faces")
     known_faces_for_live = load_known_faces()
     recognize_known_faces = st.checkbox(
-        "Recognize registered faces when a person alert is triggered",
+        "Recognize registered faces when a person is visible",
         key="recognize_known_faces",
         disabled=not known_faces_for_live,
-        help="Matches only people enrolled on the Known Face Registration page.",
+        help="Matches only people enrolled on the Known Face Registration page. Object alerts control email and sound separately.",
     )
     if not known_faces_for_live:
         st.caption("Register a consenting person on the Known Face Registration page to enable face recognition.")
+    live_face_similarity = st.slider(
+        "Known-face matching sensitivity",
+        min_value=0.40,
+        max_value=0.70,
+        value=0.48,
+        step=0.01,
+        disabled=not recognize_known_faces,
+        key="live_face_similarity",
+        help="Start at 0.48. Raise it if a wrong person is matched; lower it only for difficult lighting or small faces.",
+    )
     enhance_low_light = st.checkbox(
         "Enhance low-light face recognition",
         value=True,
@@ -3221,6 +5399,12 @@ elif option == "Live Webcam Detection":
         key="alert_location",
         help="This label is shown on the alert and included in its email.",
     )
+    manual_gps_coordinates = st.text_input(
+        "GPS coordinates fallback (optional)",
+        placeholder="Example: 14.465556, 80.379640",
+        key="manual_alert_gps_coordinates",
+        help="Use this when browser GPS permission is blocked or the laptop has no GPS receiver.",
+    )
     share_gps_location = st.checkbox(
         "Share this browser's GPS location in known-face alerts",
         key="share_gps_location",
@@ -3237,6 +5421,14 @@ elif option == "Live Webcam Detection":
     if share_gps_location and st.button("Request GPS location"):
         st.session_state["gps_request_number"] += 1
     gps_location = st.session_state.get("approved_gps_location", "")
+    manual_coordinates = parse_camera_coordinates(manual_gps_coordinates)
+    if manual_gps_coordinates.strip() and not manual_coordinates:
+        st.warning("GPS coordinates must be latitude, longitude. Example: 14.465556, 80.379640")
+    elif manual_coordinates:
+        latitude, longitude = manual_coordinates
+        gps_location = f"GPS: {latitude:.6f}, {longitude:.6f}"
+        st.session_state["approved_gps_location"] = gps_location
+        st.success(f"Using entered GPS location: {gps_location}")
     if share_gps_location:
         try:
             gps_component_key = f"known_face_alert_gps_{st.session_state['gps_request_number']}"
@@ -3281,8 +5473,11 @@ elif option == "Live Webcam Detection":
                     st.success(f"Using saved GPS location: {gps_location}")
                 else:
                     st.info("Allow location permission in your browser to share GPS coordinates.")
-        except Exception:
-            st.warning("Browser GPS is unavailable. You can still enter an alert location manually.")
+        except Exception as error:
+            st.warning(
+                "Browser GPS is unavailable: "
+                f"{type(error).__name__}. Use the GPS coordinates fallback or enter an alert location manually."
+            )
     alert_location_label = gps_location or alert_location.strip()
     save_alert_snapshots = st.checkbox(
         "Save alert snapshots to the gallery",
@@ -3326,8 +5521,9 @@ elif option == "Live Webcam Detection":
             st.info("Select at least one object type to start live detection.")
         else:
             live_class_ids = class_ids_for_names(model.names, live_classes)
-            live_tracking_model = YOLO(model_paths[model_label])
-            live_face_detector = load_face_detector()
+            # Reuse the cached page model. Creating another ONNX session on every
+            # Streamlit rerun can consume all available memory and stop the server.
+            live_tracking_model = model
             previous_centers = {}
             counted_in = set()
             counted_out = set()
@@ -3348,6 +5544,9 @@ elif option == "Live Webcam Detection":
             live_frame_number = [0]
             last_live_display = [None]
             last_processed_frame_time = [time.perf_counter()]
+            last_live_fps = [0.0]
+            last_inference_latency_ms = [0.0]
+            last_pipeline_latency_ms = [0.0]
 
             def draw_live_chart(image, people_counts, vehicle_counts):
                 chart_width = min(240, image.shape[1] - 20)
@@ -3392,6 +5591,7 @@ elif option == "Live Webcam Detection":
                 cv2.putText(image, "Vehicles", (chart_x + 70, chart_y + 16), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 165, 255), 1)
 
             def process_live_frame(frame):
+                pipeline_started = time.perf_counter()
                 image = frame.to_ndarray(format="bgr24")
                 frame_height, frame_width = image.shape[:2]
                 crop_width = max(1, int(frame_width / live_zoom))
@@ -3419,6 +5619,7 @@ elif option == "Live Webcam Detection":
                 else:
                     roi_x1, roi_y1, roi_x2, roi_y2 = 0, 0, image_width, image_height
                 detection_image = image[roi_y1:roi_y2, roi_x1:roi_x2]
+                inference_started = time.perf_counter()
                 results = live_tracking_model.track(
                     detection_image,
                     persist=True,
@@ -3427,6 +5628,7 @@ elif option == "Live Webcam Detection":
                     classes=live_class_ids,
                     verbose=False,
                 )
+                last_inference_latency_ms[0] = (time.perf_counter() - inference_started) * 1000
                 annotated_image = results[0].plot()
                 display_image = image.copy()
                 display_image[roi_y1:roi_y2, roi_x1:roi_x2] = annotated_image
@@ -3488,32 +5690,40 @@ elif option == "Live Webcam Detection":
                 recognition_frame_number[0] += 1
                 if blur_faces or (
                     recognize_known_faces
-                    and person_detected
-                    and bool(alerts)
                     and recognition_frame_number[0] % 3 == 0
                 ):
                     face_detection_image = (
                         enhance_low_light_image(display_image)
                         if enhance_low_light else display_image
                     )
-                    gray_image = cv2.cvtColor(face_detection_image, cv2.COLOR_BGR2GRAY)
-                    for x, y, width, height in live_face_detector.detectMultiScale(
-                        gray_image,
-                        scaleFactor=1.1,
-                        minNeighbors=5,
-                        minSize=(40, 40),
-                    ):
+                    # Use one InsightFace detector pass for both location and
+                    # embedding. Re-detecting a tightly cropped face is a
+                    # common cause of live known-face matches being missed.
+                    live_faces = detect_insightface_faces(face_detection_image)
+                    if not live_faces:
+                        live_faces = [(*location, None) for location in detect_low_quality_faces(face_detection_image)]
+                    for x, y, width, height, detected_embedding in live_faces:
                         face_region = face_detection_image[y:y + height, x:x + width]
                         match = None
                         recognition_time = time.perf_counter()
-                        if recognize_known_faces and person_detected and alerts and recognition_time - last_recognition_request_time[0] >= 5:
-                            known_face_worker.request(
-                                face_region,
-                                known_faces_for_live,
-                                (x + width / 2, y + height / 2),
-                            )
+                        if recognize_known_faces and recognition_time - last_recognition_request_time[0] >= 5:
+                            center = (x + width / 2, y + height / 2)
+                            if detected_embedding is not None:
+                                known_face_worker.request_embedding(
+                                    detected_embedding,
+                                    known_faces_for_live,
+                                    center,
+                                    live_face_similarity,
+                                )
+                            else:
+                                known_face_worker.request(
+                                    face_region,
+                                    known_faces_for_live,
+                                    center,
+                                    live_face_similarity,
+                                )
                             last_recognition_request_time[0] = recognition_time
-                        if recognize_known_faces and person_detected and alerts:
+                        if recognize_known_faces:
                             latest_match = known_face_worker.get_latest_match()
                             if latest_match:
                                 name, similarity, match_x, match_y = latest_match
@@ -3533,7 +5743,9 @@ elif option == "Live Webcam Detection":
                         if match:
                             name, similarity = match
                             live_face_confirmation_counts[name] += 1
-                            confirmed = live_face_confirmation_counts[name] >= 2
+                            # A strong embedding match can be displayed at once;
+                            # weaker matches still need a second observation.
+                            confirmed = similarity >= 0.60 or live_face_confirmation_counts[name] >= 2
                             if confirmed:
                                 recognized_names.append(name)
                             cv2.rectangle(display_image, (x, y), (x + width, y + height), (0, 255, 0), 2)
@@ -3586,6 +5798,8 @@ elif option == "Live Webcam Detection":
                 current_time = time.perf_counter()
                 fps = 1 / max(current_time - last_frame_time[0], 0.000001)
                 last_frame_time[0] = current_time
+                last_live_fps[0] = fps
+                last_pipeline_latency_ms[0] = (current_time - pipeline_started) * 1000
                 overlay_x = max(15, display_image.shape[1] - 410)
                 status_text = (
                     f"FPS: {fps:.1f} | Active: {len(results[0].boxes)} | "
@@ -3669,6 +5883,16 @@ elif option == "Live Webcam Detection":
                 last_processed_frame_time[0] = time.perf_counter()
                 return av.VideoFrame.from_ndarray(display_image, format="bgr24")
 
+            st.subheader("Camera preview")
+            start_live_webcam = st.button(
+                "Start Live Webcam",
+                type="primary",
+                use_container_width=True,
+                help="Opens the browser camera permission request and starts live detection.",
+            )
+            if start_live_webcam:
+                st.info("Allow camera access in your browser when prompted. The preview will start in a few seconds.")
+
             webcam_context = webrtc_streamer(
                 key=(
                     f"live-object-detection-{alert_location_label}-"
@@ -3677,6 +5901,7 @@ elif option == "Live Webcam Detection":
                 video_frame_callback=process_live_frame,
                 media_stream_constraints={"video": True, "audio": False},
                 rtc_configuration=get_webrtc_configuration(),
+                desired_playing_state=True if start_live_webcam else None,
                 async_processing=True,
             )
 
@@ -3684,6 +5909,10 @@ elif option == "Live Webcam Detection":
             def show_webcam_connection_health():
                 st.subheader("Webcam Connection Health")
                 if webcam_context.state.playing:
+                    fps_column, inference_column, pipeline_column = st.columns(3)
+                    fps_column.metric("Processing FPS", f"{last_live_fps[0]:.1f}")
+                    inference_column.metric("YOLO latency", f"{last_inference_latency_ms[0]:.0f} ms")
+                    pipeline_column.metric("Frame pipeline", f"{last_pipeline_latency_ms[0]:.0f} ms")
                     seconds_since_frame = time.perf_counter() - last_processed_frame_time[0]
                     if seconds_since_frame > 12:
                         st.warning(
@@ -3910,7 +6139,7 @@ elif option == "Object Tracking":
                             best_face_details = None
 
                             # Start tracking with a fresh tracker state
-                            tracking_model = YOLO(model_paths[model_label])
+                            tracking_model = YOLO(selected_model_path)
 
                             while True:
 
